@@ -1,533 +1,453 @@
-"""FastAPI backend: sources + scrape; RSS pipeline (Meridian-style) with queue worker."""
+"""
+Elyot API — FastAPI REST layer for the market sentiment inference engine.
 
-import json
-import sqlite3
+Endpoints:
+    /api/sources          - Manage RSS sources
+    /api/ingest           - Trigger RSS ingestion
+    /api/process          - Enqueue articles for processing
+    /api/queue            - Queue status
+    /api/articles         - Browse processed articles
+    /api/articles/stats   - Pipeline statistics
+    /api/insights         - Generate market insights (TF-IDF + entities + sentiment)
+    /api/signals          - View aggregated market signals
+    /api/signals/compute  - Compute new signals from recent articles
+    /api/entities         - Browse extracted entities with sentiment
+    /api/reports          - Generated report storage
+    /api/config           - Pipeline configuration (read-only, no secrets)
+    /api/health           - Health check
+"""
+
+import logging
 import threading
 import time
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from datetime import datetime, timezone
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
 from pydantic import BaseModel
 
-from article_scraper import scrape_articles_async
-from config import (
-    get_config_for_api,
-    scrape_concurrency_max,
-    scrape_timeout_per_url,
-    scrape_whitelist_scrape_candidates,
-    scrape_whitelist_search_size,
-    scheduler_interval_minutes,
-)
-from database import (
-    create_source as db_create_source,
-    delete_source,
-    get_events_for_date,
-    get_last_report,
-    get_report_by_slug_or_date,
-    get_source_items,
-    get_source_with_stats,
-    get_sources_with_stats,
-    get_latest_scraped,
-    get_latest_for_export,
-    init_db,
-    insert_report,
-    list_reports,
-    load_feeds_into_sources,
-    sync_sources_from_feeds,
-    subscribe_newsletter,
-)
-from report_utils import ensure_date, generate_report_slug, parse_slug_to_date
-from rss_ingestor import ingest_all_due
-from worker import (
-    enqueue_item_ids,
-    enqueue_pending,
-    processing_queue,
-    start_worker_thread,
-)
-from insights import generate_insights, run_step_tfidf, run_step_phrases, run_step_sentiment
+import database as db
+import rss_ingestor
+import worker
+from config import RSS, public_config
+from sentiment import generate_insights, compute_signals, run_grounded_keyword_pipeline
 
-app = FastAPI(title="Article Scraper API")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(name)s] %(levelname)s %(message)s",
+)
+log = logging.getLogger("elyot.api")
+
+app = FastAPI(title="Elyot", version="2.0.0")
+
 app.add_middleware(
-    CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
-_scheduler_running = False
 
+# ---------------------------------------------------------------------------
+# Startup
+# ---------------------------------------------------------------------------
 
 @app.on_event("startup")
 def startup():
-    init_db()
-    load_feeds_into_sources()
-    sync_sources_from_feeds()
-    start_worker_thread()
-
-    # Background scheduler (Meridian-style); interval from config
-    def scheduler():
-        global _scheduler_running
-        _scheduler_running = True
-        interval = max(1, scheduler_interval_minutes())
-        while _scheduler_running:
-            try:
-                new_ids = ingest_all_due(limit_sources=None)
-                if new_ids:
-                    enqueue_item_ids(new_ids)
-            except Exception:
-                pass
-            time.sleep(60 * interval)
-
-    threading.Thread(target=scheduler, daemon=True).start()
+    db.init_db()
+    db.init_kg_db()
+    db.seed_kg_from_aliases()
+    db.load_feeds_from_json()
+    worker.start_worker()
+    _start_scheduler()
+    log.info("Elyot API started")
 
 
-SOURCES_PATH = Path(__file__).parent / "sources.json"
+# ---------------------------------------------------------------------------
+# Scheduler — periodically ingest + enqueue
+# ---------------------------------------------------------------------------
+
+def _scheduler_loop():
+    while True:
+        try:
+            new_ids = rss_ingestor.ingest_all_due()
+            if new_ids:
+                worker.enqueue_pending()
+                log.info("Scheduler: ingested %d new articles", len(new_ids))
+        except Exception:
+            log.exception("Scheduler error")
+        time.sleep(RSS.scheduler_interval_minutes * 60)
 
 
-def _load_sources() -> dict:
-    if not SOURCES_PATH.exists():
-        return {"high_credibility": [], "medium_credibility": [], "low_credibility": []}
-    return json.loads(SOURCES_PATH.read_text(encoding="utf-8"))
+def _start_scheduler():
+    t = threading.Thread(target=_scheduler_loop, daemon=True, name="elyot-scheduler")
+    t.start()
 
 
-def _normalize_domain(domain: str) -> str:
-    return (domain or "").lower().lstrip("www.")
+# ---------------------------------------------------------------------------
+# Request models
+# ---------------------------------------------------------------------------
 
-
-def _credibility(source: str | None, sources: dict) -> str | None:
-    if not source:
-        return None
-    norm = _normalize_domain(source)
-    for tier in ("high_credibility", "medium_credibility", "low_credibility"):
-        for d in sources.get(tier, []):
-            if norm == _normalize_domain(d) or norm.endswith(
-                "." + _normalize_domain(d)
-            ):
-                return tier.replace("_credibility", "")
-    return None
-
-
-class ScrapeRequest(BaseModel):
-    keyword: str
-    max: int = 5
-    concurrency: int = 12
-    whitelist_only: bool = False
-    timeout_per_url: int | None = None
-    whitelist_search_size: int | None = None
-    whitelist_scrape_candidates: int | None = None
-
-
-def _allowed_domains_from_sources(sources: dict) -> set[str]:
-    out = set()
-    for tier in ("high_credibility", "medium_credibility", "low_credibility"):
-        for d in sources.get(tier, []):
-            out.add(_normalize_domain(d))
-    return out
-
-
-@app.get("/api/config")
-def get_config():
-    """Read-only pipeline knobs (no secrets)."""
-    return get_config_for_api()
-
-
-@app.get("/api/sources")
-def get_sources():
-    return _load_sources()
-
-
-@app.post("/api/scrape")
-async def post_scrape(req: ScrapeRequest):
-    if not req.keyword.strip():
-        raise HTTPException(400, "keyword is required")
-    sources = _load_sources()
-    allowed = _allowed_domains_from_sources(sources) if req.whitelist_only else None
-    timeout = (
-        req.timeout_per_url
-        if req.timeout_per_url is not None
-        else scrape_timeout_per_url()
-    )
-    concurrency_cap = scrape_concurrency_max()
-    raw = await scrape_articles_async(
-        req.keyword,
-        max_search=min(req.max, concurrency_cap),
-        timeout_per_url=timeout,
-        concurrency=min(req.concurrency, concurrency_cap),
-        allowed_domains=allowed,
-        whitelist_search_size=req.whitelist_search_size,
-        whitelist_scrape_candidates=req.whitelist_scrape_candidates,
-    )
-    articles = [
-        {
-            "title": a.title,
-            "url": a.url,
-            "text": a.text,
-            "source": a.source,
-            "credibility": _credibility(a.source, sources),
-        }
-        for a in raw
-    ]
-    return {"articles": articles}
-
-
-# ---- RSS pipeline (Meridian-style) ----
-
-
-class FeedCreate(BaseModel):
-    name: str
-    url: str
-    scrape_frequency_minutes: int = 240
-    rss_paywall: bool = False
-    credibility: str | None = None
-
-
-@app.get("/api/feeds")
-def get_feeds(include_stats: bool = False):
-    if include_stats:
-        return {"feeds": get_sources_with_stats(days=7)}
-    from database import get_sources
-
-    return {"feeds": get_sources()}
-
-
-@app.post("/api/feeds")
-def post_feed(body: FeedCreate):
-    try:
-        feed_id = db_create_source(
-            name=body.name,
-            feed_url=body.url,
-            scrape_frequency_minutes=body.scrape_frequency_minutes,
-            rss_paywall=body.rss_paywall,
-            credibility=body.credibility,
-        )
-        return {"id": feed_id, "success": True}
-    except sqlite3.IntegrityError:
-        raise HTTPException(409, "A feed with this URL already exists")
-
-
-@app.get("/api/feeds/{feed_id:int}")
-def get_feed_detail(
-    feed_id: int, limit: int = 50, offset: int = 0, status: str | None = None
-):
-    source = get_source_with_stats(feed_id, days=7)
-    if not source:
-        raise HTTPException(404, "Feed not found")
-    items = get_source_items(feed_id, limit=limit, offset=offset, status=status)
-    return {"feed": source, "items": items}
-
-
-@app.delete("/api/feeds/{feed_id:int}")
-def delete_feed(feed_id: int):
-    if not delete_source(feed_id):
-        raise HTTPException(404, "Feed not found")
-    return {"success": True}
-
-
-@app.post("/api/ingest")
-def post_ingest(limit_sources: int | None = None):
-    """Run RSS ingestion for due sources; enqueue new items. Optional limit_sources caps how many feeds to poll."""
-    new_ids = ingest_all_due(limit_sources=limit_sources)
-    enqueue_item_ids(new_ids)
-    return {"ingested": len(new_ids), "enqueued": len(new_ids)}
-
-
-@app.get("/api/ingested")
-def get_ingested(limit: int = 100, status: str | None = None):
-    from database import get_ingested_items
-
-    return {"items": get_ingested_items(limit=limit, status=status)}
-
+class IngestRequest(BaseModel):
+    limit: int | None = None
 
 class ProcessRequest(BaseModel):
-    limit: int = 50
-    item_ids: list[int] | None = None
-
-
-@app.post("/api/process")
-def post_process(req: ProcessRequest):
-    """Enqueue NEW items for processing (by limit or by explicit item_ids)."""
-    if req.item_ids:
-        enqueue_item_ids(req.item_ids)
-        return {"enqueued": len(req.item_ids)}
-    n = enqueue_pending(limit=req.limit)
-    return {"enqueued": n}
-
-
-@app.get("/api/queue")
-def get_queue_size():
-    return {"size": processing_queue.qsize()}
-
-
-@app.get("/api/latest")
-def get_latest(limit: int = 30):
-    """Recently scraped articles from Meridian sources (RSS pipeline)."""
-    items = get_latest_scraped(limit=min(limit, 100))
-    return {"articles": items}
-
-
-def _resolve_insights_articles(req: "InsightsRequest | None") -> list[dict]:
-    """Resolve articles from request (search results or Latest from DB)."""
-    if req and req.articles and len(req.articles) > 0:
-        return [
-            {
-                "title": a.get("title", ""),
-                "text": a.get("text", ""),
-                "source": a.get("source", "Unknown"),
-            }
-            for a in req.articles
-        ]
-    limit = min((req.limit if req else 50), 100)
-    from database import get_latest_for_export
-    return get_latest_for_export(limit=limit)
-
+    limit: int | None = None
+    article_ids: list[int] | None = None
 
 class InsightsRequest(BaseModel):
-    articles: list[dict] | None = None
-    limit: int = 50
+    hours: int = 24
+    limit: int = 200
+    max_keywords: int | None = None
+    extra_stop_words: list[str] | None = None
+    max_df_pct: float | None = None
     include_steps: bool = False
-    max_words: int = 50
-    phrases_per_word: int = 30
-    max_phrases_per_source: int = 3
-    extra_stop_words: list[str] | None = None
-    max_df_pct: float | None = 85.0
+
+class ComputeSignalsRequest(BaseModel):
+    hours: int = 24
+    limit: int = 500
+    windows: list[int] | None = None
+
+class KeywordPipelineRequest(BaseModel):
+    hours: int = 24
+    limit: int = 200
+
+class WatchlistAddRequest(BaseModel):
+    keyword: str
+    priority: float = 1.0
+
+class WatchlistRemoveRequest(BaseModel):
+    keyword: str
+
+class CreateSourceRequest(BaseModel):
+    name: str
+    feed_url: str
+    scrape_freq_min: int = 60
+    rss_paywall: bool = False
+    credibility: str = "medium"
+    category: str = "general"
+
+class KGNodeRequest(BaseModel):
+    name: str
+    entity_type: str = "unknown"
+    canonical_name: str | None = None
+    description: str | None = None
+    properties: dict | None = None
+
+class KGEdgeRequest(BaseModel):
+    source_id: int
+    target_id: int
+    relation: str
+    sentiment: float = 0.0
+    weight: float = 1.0
+    properties: dict | None = None
 
 
-@app.post("/api/insights/generate")
-def post_insights_generate(req: InsightsRequest | None = None):
-    """Generate ML insights. Pass articles in body (from search) or omit to use Latest (RSS pipeline).
-    Set include_steps=True to return intermediate step outputs for debugging."""
-    articles = _resolve_insights_articles(req)
-    if not articles:
-        raise HTTPException(400, "No articles to analyze. Run a search or ingest + process first.")
-    include_steps = bool(req and req.include_steps)
-    max_words = (req.max_words if req else 50)
-    phrases_per_word = (req.phrases_per_word if req else 30)
-    max_phrases_per_source = (req.max_phrases_per_source if req else 3)
-    extra_stop_words = (req.extra_stop_words if req else None)
-    max_df_pct = (req.max_df_pct if req else 85.0)
-    insights = generate_insights(
-        articles,
-        max_words=max_words,
-        phrases_per_word=phrases_per_word,
-        max_phrases_per_source=max_phrases_per_source,
-        extra_stop_words=extra_stop_words,
-        max_df_pct=max_df_pct,
-        include_steps=include_steps,
-    )
-    if not insights:
-        raise HTTPException(503, "Insights generation failed.")
-    return insights
+# ---------------------------------------------------------------------------
+# Health
+# ---------------------------------------------------------------------------
 
-
-class StepTfidfRequest(BaseModel):
-    articles: list[dict] | None = None
-    limit: int = 50
-    max_features: int = 50
-    extra_stop_words: list[str] | None = None
-    max_df_pct: float | None = 85.0
-
-
-@app.post("/api/insights/step/tfidf")
-def post_insights_step_tfidf(req: StepTfidfRequest | None = None):
-    """Step 1: Cross-relevance word extraction via TF-IDF. Returns top_words with df, idf for debugging."""
-    articles = _resolve_insights_articles(req)
-    if not articles:
-        raise HTTPException(400, "No articles to analyze.")
-    return run_step_tfidf(
-        articles,
-        max_features=(req.max_features if req else 50),
-        extra_stop_words=(req.extra_stop_words if req else None),
-        max_df_pct=(req.max_df_pct if req else 85.0),
-    )
-
-
-class StepPhrasesRequest(BaseModel):
-    articles: list[dict] | None = None
-    limit: int = 50
-    top_words: list[dict] | list[list] | None = None  # from step1 or [{word, tfidf_score}, ...]
-    phrases_per_word: int = 30
-    max_phrases_per_source: int = 3
-
-
-@app.post("/api/insights/step/phrases")
-def post_insights_step_phrases(req: StepPhrasesRequest | None = None):
-    """Step 2: Retrieve sentences containing each top word. Pass top_words from step/tfidf or omit to run step1 first."""
-    articles = _resolve_insights_articles(req)
-    if not articles:
-        raise HTTPException(400, "No articles to analyze.")
-    top_words = None
-    if req and req.top_words and len(req.top_words) > 0:
-        tw = req.top_words
-        top_words = [
-            tw[i] if isinstance(tw[i], dict) else {"word": tw[i][0], "tfidf_score": tw[i][1]}
-            for i in range(len(tw))
-        ]
-    if not top_words:
-        step1 = run_step_tfidf(articles, max_features=50)
-        top_words = step1["top_words"]
-    return run_step_phrases(
-        articles,
-        top_words,
-        phrases_per_word=(req.phrases_per_word if req else 30),
-        max_phrases_per_source=(req.max_phrases_per_source if req else 3),
-    )
-
-
-class StepSentimentRequest(BaseModel):
-    phrases_per_word: dict[str, list[dict]] | None = None  # from step2
-
-
-@app.post("/api/insights/step/sentiment")
-def post_insights_step_sentiment(req: StepSentimentRequest | None = None):
-    """Step 3: VADER sentiment on each phrase. Pass phrases_per_word from step/phrases."""
-    if not req or not req.phrases_per_word:
-        raise HTTPException(400, "No phrases_per_word. Run step/phrases first.")
-    return run_step_sentiment(req.phrases_per_word)
-
-
-@app.get("/api/export/latest")
-def export_latest(limit: int = 500):
-    """Export scraped articles as JSONL (ML-readable). Full text + optional Meridian analysis."""
-    items = get_latest_for_export(limit=min(limit, 2000))
-    lines = []
-    for i, row in enumerate(items):
-        rec = {
-            "id": row["id"],
-            "title": row["title"],
-            "url": row["url"],
-            "text": row["text"],
-            "source": row["source"],
-            "credibility": row["credibility"],
-            "published_at": row["published_at"],
-            "processed_at": row["processed_at"],
-        }
-        if row.get("embedding_text"):
-            rec["embedding_text"] = row["embedding_text"]
-        if row.get("analysis"):
-            rec["analysis"] = row["analysis"]
-        lines.append(json.dumps(rec, ensure_ascii=False))
-    body = "\n".join(lines)
-    return Response(
-        content=body,
-        media_type="application/x-ndjson",
-        headers={"Content-Disposition": 'attachment; filename="articles-latest.jsonl"'},
-    )
-
-
-# ---- Reports (Meridian-style) ----
-
-
-class ReportCreate(BaseModel):
-    title: str
-    content: str
-    total_articles: int
-    total_sources: int
-    used_articles: int
-    used_sources: int
-    tldr: str | None = None
-    clustering_params: dict | None = None
-    model_author: str | None = None
-    created_at: str | None = None
-
-
-@app.get("/api/reports/last")
-def get_reports_last():
-    report = get_last_report()
-    if not report:
-        raise HTTPException(404, "No report found")
-    return _report_row_to_json(report)
-
-
-@app.post("/api/reports")
-def post_report(body: ReportCreate):
-    insert_report(
-        title=body.title,
-        content=body.content,
-        total_articles=body.total_articles,
-        total_sources=body.total_sources,
-        used_articles=body.used_articles,
-        used_sources=body.used_sources,
-        tldr=body.tldr,
-        clustering_params=(
-            json.dumps(body.clustering_params) if body.clustering_params else None
-        ),
-        model_author=body.model_author,
-        created_at=body.created_at,
-    )
-    return {"success": True}
-
-
-@app.get("/api/reports")
-def get_reports_list(limit: int = 50):
-    reports = list_reports(limit=limit)
-    return {"reports": [_report_row_to_json(r) for r in reports]}
-
-
-@app.get("/api/reports/{slug_or_date}")
-def get_report_detail(slug_or_date: str):
-    lookup = parse_slug_to_date(slug_or_date) or slug_or_date
-    report = get_report_by_slug_or_date(lookup)
-    if not report:
-        raise HTTPException(404, "Report not found")
-    return _report_row_to_json(report)
-
-
-def _report_row_to_json(r: dict) -> dict:
-    out = dict(r)
-    if out.get("clustering_params") and isinstance(out["clustering_params"], str):
-        try:
-            out["clustering_params"] = json.loads(out["clustering_params"])
-        except Exception:
-            pass
-    if out.get("created_at"):
-        try:
-            out["slug"] = generate_report_slug(ensure_date(out["created_at"]))
-        except Exception:
-            out["slug"] = (
-                out["created_at"][:10] if isinstance(out["created_at"], str) else None
-            )
-    return out
-
-
-# ---- Newsletter ----
-
-
-class SubscribeRequest(BaseModel):
-    email: str
-
-
-@app.post("/api/subscribe")
-def post_subscribe(body: SubscribeRequest):
-    if not (body.email or "").strip():
-        raise HTTPException(400, "email is required")
-    subscribed = subscribe_newsletter(body.email.strip())
+@app.get("/api/health")
+def health():
+    stats = db.get_article_stats()
     return {
-        "subscribed": subscribed,
-        "message": "Subscribed" if subscribed else "Already subscribed",
+        "status": "ok",
+        "queue_size": worker.queue_size(),
+        "articles": stats,
     }
 
 
-# ---- Events (30-hour window ending 7am UTC) ----
+# ---------------------------------------------------------------------------
+# Sources
+# ---------------------------------------------------------------------------
+
+@app.get("/api/sources")
+def list_sources():
+    return db.get_all_sources()
 
 
-@app.get("/api/events")
-def get_events(date: str | None = None):
-    if date:
-        try:
-            end_dt = datetime.fromisoformat(date + "T07:00:00+00:00")
-        except ValueError:
-            raise HTTPException(400, "Invalid date format. Use yyyy-mm-dd")
+@app.post("/api/sources")
+def create_source(req: CreateSourceRequest):
+    sid = db.upsert_source(
+        req.name, req.feed_url, req.scrape_freq_min,
+        req.rss_paywall, req.credibility, req.category,
+    )
+    return {"id": sid, "status": "created"}
+
+
+@app.delete("/api/sources/{source_id}")
+def delete_source(source_id: int):
+    conn = db._conn()
+    conn.execute("DELETE FROM data_sources WHERE id = ?", (source_id,))
+    conn.commit()
+    conn.close()
+    return {"status": "deleted"}
+
+
+# ---------------------------------------------------------------------------
+# Ingestion & Processing
+# ---------------------------------------------------------------------------
+
+@app.post("/api/ingest")
+def ingest(req: IngestRequest | None = None):
+    new_ids = rss_ingestor.ingest_all_due()
+    if new_ids:
+        worker.enqueue_pending()
+    return {"new_articles": len(new_ids), "ids": new_ids[:50]}
+
+
+@app.post("/api/process")
+def process(req: ProcessRequest | None = None):
+    if req and req.article_ids:
+        count = worker.enqueue_ids(req.article_ids)
     else:
-        now = datetime.now(timezone.utc)
-        end_dt = now.replace(hour=7, minute=0, second=0, microsecond=0)
-        if now.hour < 7:
-            end_dt = end_dt - timedelta(days=1)
-    start_dt = end_dt - timedelta(hours=30)
-    start_iso = start_dt.strftime("%Y-%m-%dT%H:%M:%S") + "Z"
-    end_iso = end_dt.strftime("%Y-%m-%dT%H:%M:%S") + "Z"
-    sources, events = get_events_for_date(start_iso, end_iso)
+        limit = req.limit if req else None
+        count = worker.enqueue_pending(limit)
+    return {"enqueued": count, "queue_size": worker.queue_size()}
+
+
+@app.get("/api/queue")
+def queue_status():
+    stats = db.get_article_stats()
     return {
-        "sources": [{"id": s["id"], "name": s["name"]} for s in sources],
-        "events": events,
-        "dateRange": {"startDate": start_iso, "endDate": end_iso},
+        "queue_size": worker.queue_size(),
+        "articles": stats,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Articles
+# ---------------------------------------------------------------------------
+
+@app.get("/api/articles")
+def list_articles(limit: int = 50, hours: int | None = None):
+    articles = db.get_processed_articles(limit=min(limit, 500), hours=hours)
+    return {"articles": articles, "count": len(articles)}
+
+
+@app.get("/api/articles/stats")
+def article_stats():
+    return db.get_article_stats()
+
+
+# ---------------------------------------------------------------------------
+# Insights (TF-IDF + Entity + Sentiment analysis)
+# ---------------------------------------------------------------------------
+
+@app.post("/api/insights")
+def insights(req: InsightsRequest | None = None):
+    if req is None:
+        req = InsightsRequest()
+    articles = db.get_processed_articles(limit=req.limit, hours=req.hours)
+    if not articles:
+        raise HTTPException(404, "No processed articles found")
+
+    result = generate_insights(
+        articles,
+        max_words=req.max_keywords,
+        extra_stop_words=req.extra_stop_words,
+        max_df_pct=req.max_df_pct,
+        include_steps=req.include_steps,
+    )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Signals (Aggregated market sentiment)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/signals")
+def list_signals(window: int | None = None, limit: int = 50):
+    signals = db.get_latest_signals(window_hours=window, limit=min(limit, 200))
+    return {"signals": signals, "count": len(signals)}
+
+
+@app.post("/api/signals/compute")
+def compute_market_signals(req: ComputeSignalsRequest | None = None):
+    if req is None:
+        req = ComputeSignalsRequest()
+    articles = db.get_processed_articles(limit=req.limit, hours=req.hours)
+    if not articles:
+        raise HTTPException(404, "No processed articles found")
+
+    signals = compute_signals(articles, windows=req.windows)
+    return {
+        "signals_computed": len(signals),
+        "article_count": len(articles),
+        "signals": signals,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Entities
+# ---------------------------------------------------------------------------
+
+@app.get("/api/entities")
+def list_entities(limit: int = 50):
+    conn = db._conn()
+    rows = conn.execute("""
+        SELECT e.*,
+            COUNT(ae.article_id) AS article_count,
+            AVG(ss.score) AS avg_sentiment
+        FROM entities e
+        LEFT JOIN article_entities ae ON e.id = ae.entity_id
+        LEFT JOIN sentiment_scores ss ON e.id = ss.entity_id
+        GROUP BY e.id
+        ORDER BY article_count DESC
+        LIMIT ?
+    """, (min(limit, 200),)).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/entities/{entity_id}/sentiment")
+def entity_sentiment(entity_id: int, hours: int = 24):
+    scores = db.get_sentiments_for_entity(entity_id, hours=hours)
+    if not scores:
+        raise HTTPException(404, "No sentiment data for entity")
+    return {
+        "entity_id": entity_id,
+        "scores": scores,
+        "count": len(scores),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Reports
+# ---------------------------------------------------------------------------
+
+@app.get("/api/reports")
+def list_reports(limit: int = 20):
+    return db.get_reports(limit)
+
+
+@app.get("/api/reports/{slug}")
+def get_report(slug: str):
+    report = db.get_report_by_slug(slug)
+    if not report:
+        raise HTTPException(404, "Report not found")
+    return report
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+@app.get("/api/config")
+def get_config():
+    return public_config()
+
+
+# ---------------------------------------------------------------------------
+# Keyword Pipeline
+# ---------------------------------------------------------------------------
+
+@app.post("/api/keywords/analyze")
+def analyze_keywords(req: KeywordPipelineRequest | None = None):
+    if req is None:
+        req = KeywordPipelineRequest()
+    articles = db.get_processed_articles(limit=req.limit, hours=req.hours)
+    if not articles:
+        raise HTTPException(404, "No processed articles found")
+
+    result = run_grounded_keyword_pipeline(articles, window_hours=req.hours)
+    return {
+        "grounded_signals": result["grounded_signals"],
+        "keywords": result["keywords"],
+        "corpus_stats": result["corpus_stats"],
+        "stored_signals_count": result["stored_signals_count"],
+        "article_count": len(articles),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Watchlist
+# ---------------------------------------------------------------------------
+
+@app.get("/api/watchlist")
+def list_watchlist():
+    return db.get_watchlist()
+
+
+@app.post("/api/watchlist")
+def add_to_watchlist(req: WatchlistAddRequest):
+    wid = db.add_watchlist_keyword(req.keyword, req.priority)
+    return {"id": wid, "keyword": req.keyword, "status": "added"}
+
+
+@app.delete("/api/watchlist")
+def remove_from_watchlist(req: WatchlistRemoveRequest):
+    db.remove_watchlist_keyword(req.keyword)
+    return {"keyword": req.keyword, "status": "removed"}
+
+
+# ---------------------------------------------------------------------------
+# Knowledge Graph
+# ---------------------------------------------------------------------------
+
+@app.get("/api/kg/graph")
+def kg_graph(entity_type: str | None = None, relation: str | None = None):
+    return db.kg_get_graph(entity_type=entity_type, relation=relation)
+
+
+@app.get("/api/kg/meta")
+def kg_meta():
+    return {
+        "relations": db.kg_get_relations(),
+        "entity_types": db.kg_get_entity_types(),
+    }
+
+
+@app.get("/api/kg/nodes")
+def kg_list_nodes(search: str | None = None, entity_type: str | None = None,
+                 limit: int = 200):
+    return db.kg_get_nodes(search=search, entity_type=entity_type, limit=limit)
+
+
+@app.get("/api/kg/nodes/{node_id}")
+def kg_get_node(node_id: int):
+    node = db.kg_get_node(node_id)
+    if not node:
+        raise HTTPException(404, "Node not found")
+    return node
+
+
+@app.post("/api/kg/nodes")
+def kg_create_node(req: KGNodeRequest):
+    nid = db.kg_upsert_node(
+        req.name, req.entity_type, req.canonical_name,
+        req.description, req.properties, source="manual",
+    )
+    return {"id": nid, "status": "created"}
+
+
+@app.delete("/api/kg/nodes/{node_id}")
+def kg_delete_node(node_id: int):
+    db.kg_delete_node(node_id)
+    return {"status": "deleted"}
+
+
+@app.post("/api/kg/edges")
+def kg_create_edge(req: KGEdgeRequest):
+    eid = db.kg_add_edge(
+        req.source_id, req.target_id, req.relation,
+        req.sentiment, req.weight, req.properties, source="manual",
+    )
+    return {"id": eid, "status": "created"}
+
+
+@app.delete("/api/kg/edges/{edge_id}")
+def kg_delete_edge(edge_id: int):
+    db.kg_delete_edge(edge_id)
+    return {"status": "deleted"}
+
+
+@app.post("/api/kg/seed")
+def kg_seed():
+    db.seed_kg_from_aliases()
+    graph = db.kg_get_graph()
+    return {
+        "status": "seeded",
+        "node_count": len(graph["nodes"]),
+        "edge_count": len(graph["edges"]),
     }

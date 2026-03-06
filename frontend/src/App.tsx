@@ -1,1374 +1,1214 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback } from "react";
 import type {
-  Sources,
-  Article,
-  ScrapeResponse,
-  PipelineConfig,
-  Feed,
-  IngestedItem,
-  Report,
-  EventsResponse,
+  Source, Article, InsightsResponse, Signal, ArticleStats,
+  KeywordPipelineResponse, WatchlistItem,
+  KGNode, KGGraph, KGMeta,
 } from "./types";
 
+type Tab = "dashboard" | "keywords" | "insights" | "signals" | "articles" | "sources" | "knowledge";
+
 const API = "/api";
-type Tab = "latest" | "search" | "rss" | "insights" | "reports" | "config";
 
-interface InsightsPhrase {
-  phrase: string;
-  source: string;
-  sentiment: { compound: number; label: string };
-}
-interface InsightsWord {
-  word: string;
-  tfidf_score: number;
-  phrases: InsightsPhrase[];
-}
-interface InsightsSteps {
-  step1_tfidf?: { top_words: Array<{ word: string; tfidf_score: number; df?: number; df_pct?: number; idf?: number }>; corpus_stats?: { n_docs: number; vocab_size: number } };
-  step2_phrases?: { per_word: Record<string, Array<{ phrase: string; source: string }>> };
-  step3_sentiment?: { per_word: Record<string, Array<{ phrase: string; source: string; sentiment: { compound: number; label: string } }>> };
-}
-interface InsightsData {
-  top_words: InsightsWord[];
-  article_count?: number;
-  source_count?: number;
-  sources_analyzed?: string[];
-  steps?: InsightsSteps;
+function sentimentColor(score: number): string {
+  if (score > 0.3) return "var(--green)";
+  if (score > 0.1) return "var(--green-dim)";
+  if (score < -0.3) return "var(--red)";
+  if (score < -0.1) return "var(--red-dim)";
+  return "var(--text-muted)";
 }
 
-function CredibilityBadge({
-  credibility,
-}: {
-  credibility: Article["credibility"];
-}) {
-  if (!credibility) return null;
-  const cls =
-    credibility === "high"
-      ? "badge badge-high"
-      : credibility === "medium"
-        ? "badge badge-medium"
-        : "badge badge-low";
-  return <span className={cls}>{credibility}</span>;
+function trendIcon(trend: string): string {
+  if (trend === "rising") return "▲";
+  if (trend === "falling") return "▼";
+  return "●";
 }
 
-function Toast({
-  message,
-  type,
-  onDismiss,
-}: {
-  message: string;
-  type: "success" | "error";
-  onDismiss: () => void;
-}) {
-  useEffect(() => {
-    const t = setTimeout(onDismiss, 4000);
-    return () => clearTimeout(t);
-  }, [onDismiss]);
+function trendColor(trend: string): string {
+  if (trend === "rising") return "var(--green)";
+  if (trend === "falling") return "var(--red)";
+  return "var(--text-muted)";
+}
+
+function credBadge(cred: string) {
+  const colors: Record<string, string> = {
+    high: "var(--green)", medium: "var(--yellow)", low: "var(--red-dim)",
+  };
   return (
-    <div className={`alert alert-${type}`} role="alert">
-      {message}
+    <span className="badge" style={{ background: colors[cred] || "var(--bg-3)" }}>
+      {cred}
+    </span>
+  );
+}
+
+function typeBadge(type: string) {
+  const colors: Record<string, string> = {
+    company: "#3b82f6", sector: "#8b5cf6", commodity: "#f59e0b",
+    currency: "#10b981", index: "#6366f1", crypto: "#f97316",
+    person: "#ec4899", country: "#14b8a6", unknown: "#6b7280",
+  };
+  return (
+    <span className="badge" style={{ background: colors[type] || "#6b7280" }}>
+      {type}
+    </span>
+  );
+}
+
+function SentimentBar({ score }: { score: number }) {
+  const pct = ((score + 1) / 2) * 100;
+  return (
+    <div className="sentiment-bar">
+      <div className="sentiment-fill" style={{
+        width: `${pct}%`,
+        background: sentimentColor(score),
+      }} />
+      <span className="sentiment-label">{score > 0 ? "+" : ""}{score.toFixed(3)}</span>
     </div>
   );
 }
 
-export default function App() {
-  const [tab, setTab] = useState<Tab>("latest");
-  const [sources, setSources] = useState<Sources | null>(null);
-  const [config, setConfig] = useState<PipelineConfig | null>(null);
-  const [keyword, setKeyword] = useState("");
-  const [max, setMax] = useState(5);
-  const [concurrency, setConcurrency] = useState(12);
-  const [timeoutPerUrl, setTimeoutPerUrl] = useState(15);
-  const [whitelistOnly, setWhitelistOnly] = useState(false);
-  const [whitelistSearchSize, setWhitelistSearchSize] = useState<number | "">(
-    "",
+// ---------------------------------------------------------------------------
+// Dashboard Tab
+// ---------------------------------------------------------------------------
+function DashboardTab() {
+  const [stats, setStats] = useState<ArticleStats | null>(null);
+  const [queueSize, setQueueSize] = useState(0);
+  const [signals, setSignals] = useState<Signal[]>([]);
+
+  const refresh = useCallback(async () => {
+    try {
+      const [healthRes, sigRes] = await Promise.all([
+        fetch(`${API}/health`),
+        fetch(`${API}/signals?limit=20`),
+      ]);
+      const health = await healthRes.json();
+      setStats(health.articles);
+      setQueueSize(health.queue_size);
+      const sigData = await sigRes.json();
+      setSignals(sigData.signals || []);
+    } catch (e) { console.error(e); }
+  }, []);
+
+  useEffect(() => { refresh(); }, [refresh]);
+
+  const triggerIngest = async () => {
+    await fetch(`${API}/ingest`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    refresh();
+  };
+
+  const triggerProcess = async () => {
+    await fetch(`${API}/process`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    refresh();
+  };
+
+  return (
+    <div className="tab-content">
+      <div className="dashboard-grid">
+        <div className="card stat-card">
+          <h3>Pipeline</h3>
+          {stats ? (
+            <div className="stat-grid">
+              <div><span className="stat-value">{stats.total}</span><span className="stat-label">Total</span></div>
+              <div><span className="stat-value">{stats.pending}</span><span className="stat-label">Pending</span></div>
+              <div><span className="stat-value">{stats.processing}</span><span className="stat-label">Processing</span></div>
+              <div><span className="stat-value">{stats.processed}</span><span className="stat-label">Processed</span></div>
+              <div><span className="stat-value">{stats.failed}</span><span className="stat-label">Failed</span></div>
+              <div><span className="stat-value">{queueSize}</span><span className="stat-label">Queue</span></div>
+            </div>
+          ) : <p>Loading...</p>}
+          <div className="button-row">
+            <button onClick={triggerIngest}>Ingest Feeds</button>
+            <button onClick={triggerProcess}>Process Queue</button>
+            <button onClick={refresh}>Refresh</button>
+          </div>
+        </div>
+
+        <div className="card">
+          <h3>Latest Signals</h3>
+          {signals.length === 0 ? (
+            <p className="muted">No signals computed yet. Process articles first, then compute signals.</p>
+          ) : (
+            <div className="signal-list">
+              {signals.slice(0, 12).map((s) => (
+                <div key={s.id} className="signal-item">
+                  <div className="signal-header">
+                    <span style={{ color: trendColor(s.trend), fontWeight: 700 }}>
+                      {trendIcon(s.trend)}
+                    </span>
+                    <span className="signal-name">{s.entity_name || s.keyword}</span>
+                    {s.entity_type && typeBadge(s.entity_type)}
+                    <span className="muted">{s.window_hours}h</span>
+                  </div>
+                  <SentimentBar score={s.weighted_score} />
+                  <span className="muted small">
+                    {s.article_count} articles · {s.source_count} sources · std {s.score_std.toFixed(3)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
   );
-  const [whitelistScrapeCandidates, setWhitelistScrapeCandidates] = useState<
-    number | ""
-  >("");
-  const [articles, setArticles] = useState<Article[]>([]);
+}
+
+// ---------------------------------------------------------------------------
+// Insights Tab
+// ---------------------------------------------------------------------------
+function InsightsTab() {
+  const [insights, setInsights] = useState<InsightsResponse | null>(null);
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [toast, setToast] = useState<{
-    message: string;
-    type: "success" | "error";
-  } | null>(null);
+  const [hours, setHours] = useState(24);
+  const [expandedEntity, setExpandedEntity] = useState<string | null>(null);
+  const [expandedKeyword, setExpandedKeyword] = useState<string | null>(null);
+  const [showSentences, setShowSentences] = useState(false);
 
-  const [feeds, setFeeds] = useState<Feed[]>([]);
-  const [queueSize, setQueueSize] = useState<number | null>(null);
-  const [ingested, setIngested] = useState<IngestedItem[]>([]);
-  const [ingestedStatus, setIngestedStatus] = useState("");
-  const [ingestLimit, setIngestLimit] = useState<number | "">("");
-  const [processLimit, setProcessLimit] = useState(50);
-  const [latestArticles, setLatestArticles] = useState<Article[]>([]);
-  const [latestLoading, setLatestLoading] = useState(false);
-  const [reports, setReports] = useState<Report[]>([]);
-  const [lastReport, setLastReport] = useState<Report | null>(null);
-  const [eventsDate, setEventsDate] = useState("");
-  const [events, setEvents] = useState<EventsResponse | null>(null);
-  const [insights, setInsights] = useState<InsightsData | null>(null);
-  const [insightsLoading, setInsightsLoading] = useState(false);
-  const [insightsIncludeSteps, setInsightsIncludeSteps] = useState(false);
-  const [insightsWordFilter, setInsightsWordFilter] = useState("");
-  const [insightsTopN, setInsightsTopN] = useState<number | "all">(20);
-  const [insightsHiddenWords, setInsightsHiddenWords] = useState<Set<string>>(new Set());
-  const [insightsExtraStopWords, setInsightsExtraStopWords] = useState("");
-  const [insightsMaxDfPct, setInsightsMaxDfPct] = useState<number | "">(85);
-  const insightsWordsRef = useRef<HTMLDivElement>(null);
-
-  const showToast = useCallback(
-    (message: string, type: "success" | "error") => {
-      setError(null);
-      setToast({ message, type });
-    },
-    [],
-  );
-  const dismissToast = useCallback(() => setToast(null), []);
-
-  function downloadJsonl(content: string, filename: string) {
-    const blob = new Blob([content], { type: "application/x-ndjson" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    a.click();
-    URL.revokeObjectURL(url);
-  }
-
-  function exportSearchResults() {
-    if (articles.length === 0) return;
-    const lines = articles.map((a, i) =>
-      JSON.stringify({
-        id: i + 1,
-        title: a.title,
-        url: a.url,
-        text: a.text,
-        source: a.source,
-        credibility: a.credibility,
-        exported_at: new Date().toISOString(),
-      }),
-    );
-    const filename = `articles-search-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.jsonl`;
-    downloadJsonl(lines.join("\n"), filename);
-    showToast(`Exported ${articles.length} articles`, "success");
-  }
-
-  async function generateInsights(fromArticles?: Article[]) {
-    setInsightsLoading(true);
-    setError(null);
-    try {
-      const extraStop = insightsExtraStopWords
-        ? insightsExtraStopWords.split(/[,\s]+/).filter(Boolean)
-        : undefined;
-      const body =
-        fromArticles && fromArticles.length > 0
-          ? {
-              articles: fromArticles,
-              include_steps: insightsIncludeSteps,
-              extra_stop_words: extraStop,
-              max_df_pct: insightsMaxDfPct !== "" ? insightsMaxDfPct : undefined,
-            }
-          : {
-              limit: 50,
-              include_steps: insightsIncludeSteps,
-              extra_stop_words: extraStop,
-              max_df_pct: insightsMaxDfPct !== "" ? insightsMaxDfPct : undefined,
-            };
-      const r = await fetch(`${API}/insights/generate`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      if (!r.ok) {
-        const d = await r.json().catch(() => ({}));
-        throw new Error(d.detail || r.statusText);
-      }
-      const data = await r.json();
-      setInsights(data);
-      setInsightsHiddenWords(new Set());
-      showToast("Insights generated", "success");
-      if (fromArticles && fromArticles.length > 0) setTab("insights");
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to generate insights",
-      );
-      setInsights(null);
-    } finally {
-      setInsightsLoading(false);
-    }
-  }
-
-  async function exportLatest() {
-    try {
-      const r = await fetch(`${API}/export/latest?limit=500`);
-      if (!r.ok) throw new Error("Export failed");
-      const text = await r.text();
-      if (!text.trim()) {
-        showToast("No articles to export", "error");
-        return;
-      }
-      const filename = `articles-latest-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.jsonl`;
-      downloadJsonl(text, filename);
-      const count = text.trim().split("\n").length;
-      showToast(`Exported ${count} articles`, "success");
-    } catch {
-      showToast("Export failed", "error");
-    }
-  }
-
-  useEffect(() => {
-    fetch(`${API}/sources`)
-      .then((r) => r.json())
-      .then(setSources)
-      .catch(() =>
-        setSources({
-          high_credibility: [],
-          medium_credibility: [],
-          low_credibility: [],
-        }),
-      );
-  }, []);
-  useEffect(() => {
-    fetch(`${API}/config`)
-      .then((r) => r.json())
-      .then(setConfig)
-      .catch(() => setConfig(null));
-  }, []);
-
-  async function handleScrape(e: React.FormEvent) {
-    e.preventDefault();
-    setError(null);
-    setArticles([]);
+  const generate = async () => {
     setLoading(true);
     try {
-      const body: Record<string, unknown> = {
-        keyword: keyword.trim(),
-        max,
-        concurrency,
-        whitelist_only: whitelistOnly,
-        timeout_per_url: timeoutPerUrl,
-      };
-      if (whitelistOnly && whitelistSearchSize !== "")
-        body.whitelist_search_size = Number(whitelistSearchSize);
-      if (whitelistOnly && whitelistScrapeCandidates !== "")
-        body.whitelist_scrape_candidates = Number(whitelistScrapeCandidates);
-      const res = await fetch(`${API}/scrape`, {
+      const res = await fetch(`${API}/insights`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
+        body: JSON.stringify({ hours, limit: 300, include_steps: false }),
       });
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data.detail || res.statusText);
+      if (res.ok) {
+        setInsights(await res.json());
       }
-      const data: ScrapeResponse = await res.json();
-      setArticles(data.articles);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Request failed");
-    } finally {
-      setLoading(false);
-    }
-  }
+    } catch (e) { console.error(e); }
+    setLoading(false);
+  };
 
-  async function loadFeeds() {
-    const r = await fetch(`${API}/feeds?include_stats=true`);
-    const data = await r.json();
-    setFeeds(data.feeds || []);
-  }
-  async function loadQueue() {
-    const r = await fetch(`${API}/queue`);
-    const data = await r.json();
-    setQueueSize(data.size ?? 0);
-  }
-  async function loadIngested() {
-    const params = new URLSearchParams();
-    params.set("limit", "50");
-    if (ingestedStatus) params.set("status", ingestedStatus);
-    const r = await fetch(`${API}/ingested?${params}`);
-    const data = await r.json();
-    setIngested(data.items || []);
-  }
-  async function runIngest() {
-    setError(null);
-    const url =
-      ingestLimit !== ""
-        ? `${API}/ingest?limit_sources=${Number(ingestLimit)}`
-        : `${API}/ingest`;
-    const r = await fetch(url, { method: "POST" });
-    if (!r.ok) {
-      const d = await r.json().catch(() => ({}));
-      setError(d.detail || "Ingest failed");
-      return;
-    }
-    const data = await r.json();
-    await loadFeeds();
-    await loadQueue();
-    await loadIngested();
-    showToast(
-      `Ingested ${data.ingested} new items, enqueued ${data.enqueued}`,
-      "success",
-    );
-  }
-  async function runProcess() {
-    setError(null);
-    const r = await fetch(`${API}/process`, {
+  return (
+    <div className="tab-content">
+      <div className="controls-row">
+        <label>
+          Window:
+          <select value={hours} onChange={(e) => setHours(Number(e.target.value))}>
+            <option value={1}>1h</option>
+            <option value={6}>6h</option>
+            <option value={24}>24h</option>
+            <option value={72}>72h</option>
+            <option value={168}>7d</option>
+          </select>
+        </label>
+        <button onClick={generate} disabled={loading}>
+          {loading ? "Analyzing..." : "Generate Insights"}
+        </button>
+      </div>
+
+      {insights && (
+        <>
+          <div className="insight-meta">
+            {insights.article_count} articles from {insights.source_count} sources ·{" "}
+            {insights.corpus_stats.vocab_size} vocabulary terms
+          </div>
+
+          <div className="insights-grid">
+            {/* Entities with Sentiment */}
+            <div className="card">
+              <h3>Entity Sentiment ({insights.entities.length})</h3>
+              <div className="entity-list">
+                {insights.entities.map((ent) => (
+                  <div key={ent.entity} className="entity-item">
+                    <div
+                      className="entity-header clickable"
+                      onClick={() =>
+                        setExpandedEntity(expandedEntity === ent.entity ? null : ent.entity)
+                      }
+                    >
+                      <span className="entity-name">{ent.entity}</span>
+                      {typeBadge(ent.type)}
+                      <SentimentBar score={ent.avg_sentiment} />
+                      <span className="muted small">{ent.mention_count} mentions</span>
+                      <span className="expand-icon">{expandedEntity === ent.entity ? "▾" : "▸"}</span>
+                    </div>
+                    {expandedEntity === ent.entity && (
+                      <div className="entity-phrases">
+                        {ent.phrases.slice(0, 10).map((p, i) => (
+                          <div key={i} className="phrase-item">
+                            <span className="phrase-score" style={{ color: sentimentColor(p.compound) }}>
+                              {p.compound > 0 ? "+" : ""}{p.compound.toFixed(3)}
+                            </span>
+                            <span className="phrase-text">{p.phrase}</span>
+                            {p.market_relevance > 0.3 && (
+                              <span className="badge badge-small" style={{ background: "var(--accent)" }}>
+                                MKT
+                              </span>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Keywords */}
+            <div className="card">
+              <h3>Market Keywords ({insights.keywords.length})</h3>
+              <div className="keyword-list">
+                {insights.keywords.map((kw) => (
+                  <div key={kw.word} className="keyword-item">
+                    <div
+                      className="keyword-header clickable"
+                      onClick={() =>
+                        setExpandedKeyword(expandedKeyword === kw.word ? null : kw.word)
+                      }
+                    >
+                      <span className="keyword-word">{kw.word}</span>
+                      <span className="muted small">
+                        TF-IDF: {kw.tfidf_score.toFixed(2)}
+                        {kw.market_relevance > 0 && (
+                          <> · MKT: {kw.market_relevance.toFixed(1)}</>
+                        )}
+                        {" · "}{kw.df} docs ({kw.df_pct}%)
+                      </span>
+                      <span className="expand-icon">{expandedKeyword === kw.word ? "▾" : "▸"}</span>
+                    </div>
+                    {expandedKeyword === kw.word && (
+                      <div className="keyword-detail">
+                        <p className="muted small">
+                          Raw TF-IDF: {kw.raw_tfidf.toFixed(4)} · IDF: {kw.idf.toFixed(4)}
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* Top Sentences */}
+          <div className="card" style={{ marginTop: "1rem" }}>
+            <h3
+              className="clickable"
+              onClick={() => setShowSentences(!showSentences)}
+            >
+              Top Market Sentences ({insights.top_sentences.length}) {showSentences ? "▾" : "▸"}
+            </h3>
+            {showSentences && (
+              <div className="sentence-list">
+                {insights.top_sentences.map((s, i) => (
+                  <div key={i} className="sentence-item">
+                    <span className="phrase-score" style={{ color: sentimentColor(s.compound) }}>
+                      {s.compound > 0 ? "+" : ""}{s.compound.toFixed(3)}
+                    </span>
+                    <span className="phrase-text">{s.phrase}</span>
+                    <div className="sentence-meta">
+                      {s.entities?.map((e, j) => (
+                        <span key={j} className="badge badge-small">{e}</span>
+                      ))}
+                      {s.market_relevance > 0.3 && (
+                        <span className="badge badge-small" style={{ background: "var(--accent)" }}>
+                          MKT {s.market_relevance.toFixed(1)}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Keywords Tab (Grounded Keyword Pipeline)
+// ---------------------------------------------------------------------------
+function KeywordsTab() {
+  const [result, setResult] = useState<KeywordPipelineResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [hours, setHours] = useState(24);
+  const [expandedKw, setExpandedKw] = useState<string | null>(null);
+  const [watchlist, setWatchlist] = useState<WatchlistItem[]>([]);
+  const [newWatchword, setNewWatchword] = useState("");
+
+  const loadWatchlist = useCallback(async () => {
+    try {
+      const res = await fetch(`${API}/watchlist`);
+      setWatchlist(await res.json());
+    } catch (e) { console.error(e); }
+  }, []);
+
+  useEffect(() => { loadWatchlist(); }, [loadWatchlist]);
+
+  const analyze = async () => {
+    setLoading(true);
+    try {
+      const res = await fetch(`${API}/keywords/analyze`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hours, limit: 200 }),
+      });
+      if (res.ok) setResult(await res.json());
+    } catch (e) { console.error(e); }
+    setLoading(false);
+  };
+
+  const addWatch = async () => {
+    if (!newWatchword.trim()) return;
+    await fetch(`${API}/watchlist`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ limit: processLimit }),
+      body: JSON.stringify({ keyword: newWatchword.trim() }),
     });
-    if (!r.ok) {
-      const d = await r.json().catch(() => ({}));
-      setError(d.detail || "Process enqueue failed");
-      return;
-    }
-    const data = await r.json();
-    await loadQueue();
-    showToast(`Enqueued ${data.enqueued} items for processing`, "success");
-  }
-  async function loadReports() {
-    const r = await fetch(`${API}/reports?limit=20`);
-    const data = await r.json();
-    setReports(data.reports || []);
-  }
-  async function loadLastReport() {
-    try {
-      const r = await fetch(`${API}/reports/last`);
-      const data = await r.json();
-      setLastReport(data);
-    } catch {
-      setLastReport(null);
-    }
-  }
-  async function loadEvents() {
-    if (!eventsDate.trim()) return;
-    const r = await fetch(
-      `${API}/events?date=${encodeURIComponent(eventsDate)}`,
-    );
-    const data = await r.json();
-    setEvents(data);
-  }
+    setNewWatchword("");
+    loadWatchlist();
+  };
 
-  async function loadLatest() {
-    setLatestLoading(true);
-    try {
-      const r = await fetch(`${API}/latest?limit=50`);
-      const data = await r.json();
-      setLatestArticles(data.articles || []);
-    } catch {
-      setLatestArticles([]);
-    } finally {
-      setLatestLoading(false);
-    }
-  }
+  const removeWatch = async (kw: string) => {
+    await fetch(`${API}/watchlist`, {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ keyword: kw }),
+    });
+    loadWatchlist();
+  };
 
-  useEffect(() => {
-    if (tab === "latest") loadLatest();
-  }, [tab]);
-  useEffect(() => {
-    if (tab === "rss") {
-      loadFeeds();
-      loadQueue();
-      loadIngested();
-    }
-  }, [tab]);
-  useEffect(() => {
-    if (tab === "rss") loadIngested();
-  }, [ingestedStatus]);
-  useEffect(() => {
-    if (tab === "reports") {
-      loadReports();
-      loadLastReport();
-    }
-  }, [tab]);
+  return (
+    <div className="tab-content">
+      <div className="controls-row">
+        <label>
+          Window:
+          <select value={hours} onChange={(e) => setHours(Number(e.target.value))}>
+            <option value={1}>1h</option>
+            <option value={6}>6h</option>
+            <option value={24}>24h</option>
+            <option value={72}>72h</option>
+          </select>
+        </label>
+        <button onClick={analyze} disabled={loading}>
+          {loading ? "Analyzing..." : "Run Keyword Pipeline"}
+        </button>
+      </div>
+
+      {/* Watchlist */}
+      <div className="card" style={{ marginBottom: "1rem" }}>
+        <h3>Watchlist</h3>
+        <div className="controls-row">
+          <input
+            type="text"
+            placeholder="Add keyword..."
+            value={newWatchword}
+            onChange={(e) => setNewWatchword(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && addWatch()}
+          />
+          <button onClick={addWatch}>Add</button>
+        </div>
+        {watchlist.length > 0 && (
+          <div className="watchlist-tags">
+            {watchlist.map((w) => (
+              <span key={w.id} className="badge" style={{ cursor: "pointer", marginRight: 4, marginBottom: 4 }}
+                onClick={() => removeWatch(w.keyword)}>
+                {w.keyword} ×
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {result && (
+        <>
+          <div className="insight-meta">
+            {result.article_count} articles · {result.grounded_signals.length} grounded signals ·{" "}
+            {result.stored_signals_count} stored · {result.corpus_stats.vocab_size} vocab terms
+          </div>
+
+          <div className="card">
+            <h3>Grounded Keyword Signals</h3>
+            <div className="keyword-signal-list">
+              {result.grounded_signals.map((sig) => (
+                <div key={sig.keyword} className="entity-item">
+                  <div
+                    className="entity-header clickable"
+                    onClick={() => setExpandedKw(expandedKw === sig.keyword ? null : sig.keyword)}
+                  >
+                    <span className="entity-name">
+                      {sig.keyword}
+                      {sig.is_emerging && (
+                        <span className="badge badge-small" style={{ background: "var(--accent)", marginLeft: 4 }}>
+                          EMERGING{sig.spike_ratio != null ? ` ${sig.spike_ratio}×` : ""}
+                        </span>
+                      )}
+                      {sig.watchlist && (
+                        <span className="badge badge-small" style={{ background: "#8b5cf6", marginLeft: 4 }}>
+                          WATCH
+                        </span>
+                      )}
+                    </span>
+                    <SentimentBar score={sig.grounded_score} />
+                    <span className="muted small">
+                      conf: {(sig.confidence * 100).toFixed(0)}% ·
+                      {sig.source_count} src · {sig.phrase_count} phrases
+                      {sig.entity_anchors.length > 0 && (
+                        <> · ⚓ {sig.entity_anchors.join(", ")}</>
+                      )}
+                    </span>
+                    <span className="expand-icon">{expandedKw === sig.keyword ? "▾" : "▸"}</span>
+                  </div>
+
+                  {expandedKw === sig.keyword && (
+                    <div className="entity-phrases">
+                      <div className="muted small" style={{ marginBottom: 8 }}>
+                        Grounding: entity={sig.grounding.entity_anchored ? "✓" : "✗"} ·
+                        agreement={( sig.grounding.cross_source_agreement * 100).toFixed(0)}% ·
+                        credibility-weighted={sig.grounding.credibility_weighted ? "✓" : "✗"}
+                      </div>
+                      {sig.top_phrases.map((p, i) => (
+                        <div key={i} className="phrase-item">
+                          <span className="phrase-score" style={{ color: sentimentColor(p.sentiment_score) }}>
+                            {p.sentiment_score > 0 ? "+" : ""}{p.sentiment_score.toFixed(3)}
+                          </span>
+                          <span className="phrase-text">{p.phrase}</span>
+                          <span className="muted small">{p.source}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Signals Tab
+// ---------------------------------------------------------------------------
+function SignalsTab() {
+  const [signals, setSignals] = useState<Signal[]>([]);
+  const [_loading, setLoading] = useState(false);
+  const [window, setWindow] = useState<number | null>(null);
+  const [computing, setComputing] = useState(false);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const url = window ? `${API}/signals?window=${window}&limit=100` : `${API}/signals?limit=100`;
+      const res = await fetch(url);
+      const data = await res.json();
+      setSignals(data.signals || []);
+    } catch (e) { console.error(e); }
+    setLoading(false);
+  }, [window]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const computeNew = async () => {
+    setComputing(true);
+    try {
+      await fetch(`${API}/signals/compute`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hours: 24, limit: 500 }),
+      });
+      await load();
+    } catch (e) { console.error(e); }
+    setComputing(false);
+  };
+
+  return (
+    <div className="tab-content">
+      <div className="controls-row">
+        <label>
+          Window:
+          <select value={window ?? ""} onChange={(e) => setWindow(e.target.value ? Number(e.target.value) : null)}>
+            <option value="">All</option>
+            <option value={1}>1h</option>
+            <option value={6}>6h</option>
+            <option value={24}>24h</option>
+            <option value={72}>72h</option>
+          </select>
+        </label>
+        <button onClick={computeNew} disabled={computing}>
+          {computing ? "Computing..." : "Compute Signals"}
+        </button>
+        <button onClick={load}>Refresh</button>
+      </div>
+
+      {signals.length === 0 ? (
+        <p className="muted">No signals. Click "Compute Signals" after processing some articles.</p>
+      ) : (
+        <div className="signals-table">
+          <table>
+            <thead>
+              <tr>
+                <th>Trend</th>
+                <th>Entity / Keyword</th>
+                <th>Type</th>
+                <th>Score</th>
+                <th>Weighted</th>
+                <th>Std</th>
+                <th>Articles</th>
+                <th>Sources</th>
+                <th>Window</th>
+              </tr>
+            </thead>
+            <tbody>
+              {signals.map((s) => (
+                <tr key={s.id}>
+                  <td style={{ color: trendColor(s.trend), fontWeight: 700 }}>
+                    {trendIcon(s.trend)} {s.trend}
+                  </td>
+                  <td>{s.entity_name || s.keyword}</td>
+                  <td>{s.entity_type ? typeBadge(s.entity_type) : "—"}</td>
+                  <td style={{ color: sentimentColor(s.avg_score) }}>
+                    {s.avg_score > 0 ? "+" : ""}{s.avg_score.toFixed(3)}
+                  </td>
+                  <td style={{ color: sentimentColor(s.weighted_score) }}>
+                    {s.weighted_score > 0 ? "+" : ""}{s.weighted_score.toFixed(3)}
+                  </td>
+                  <td>{s.score_std.toFixed(3)}</td>
+                  <td>{s.article_count}</td>
+                  <td>{s.source_count}</td>
+                  <td>{s.window_hours}h</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Articles Tab
+// ---------------------------------------------------------------------------
+function ArticlesTab() {
+  const [articles, setArticles] = useState<Article[]>([]);
+  const [_loading, setLoading] = useState(true);
+  const [hours, setHours] = useState(24);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await fetch(`${API}/articles?limit=100&hours=${hours}`);
+      const data = await res.json();
+      setArticles(data.articles || []);
+    } catch (e) { console.error(e); }
+    setLoading(false);
+  }, [hours]);
+
+  useEffect(() => { load(); }, [load]);
+
+  return (
+    <div className="tab-content">
+      <div className="controls-row">
+        <label>
+          Window:
+          <select value={hours} onChange={(e) => setHours(Number(e.target.value))}>
+            <option value={6}>6h</option>
+            <option value={24}>24h</option>
+            <option value={72}>3d</option>
+            <option value={168}>7d</option>
+          </select>
+        </label>
+        <button onClick={load}>Refresh</button>
+        <span className="muted">{articles.length} articles</span>
+      </div>
+
+      <div className="article-list">
+        {articles.map((a) => (
+          <div key={a.id} className="article-item card">
+            <div className="article-header">
+              <a href={a.url} target="_blank" rel="noopener noreferrer" className="article-title">
+                {a.title || a.url}
+              </a>
+              <div className="article-meta">
+                <span className="source-name">{a.source_name}</span>
+                {credBadge(a.credibility)}
+                <span className="badge badge-small">{a.category}</span>
+                {a.processed_at && (
+                  <span className="muted small">
+                    {new Date(a.processed_at).toLocaleString()}
+                  </span>
+                )}
+              </div>
+            </div>
+            {a.body && (
+              <p className="article-excerpt">{a.body.slice(0, 300)}...</p>
+            )}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Sources Tab
+// ---------------------------------------------------------------------------
+function SourcesTab() {
+  const [sources, setSources] = useState<Source[]>([]);
+  const [_loading, setLoading] = useState(true);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await fetch(`${API}/sources`);
+      setSources(await res.json());
+    } catch (e) { console.error(e); }
+    setLoading(false);
+  }, []);
+
+  useEffect(() => { load(); }, [load]);
+
+  return (
+    <div className="tab-content">
+      <div className="controls-row">
+        <button onClick={load}>Refresh</button>
+        <span className="muted">{sources.length} sources</span>
+      </div>
+
+      <div className="sources-table">
+        <table>
+          <thead>
+            <tr>
+              <th>Name</th>
+              <th>Category</th>
+              <th>Credibility</th>
+              <th>Frequency</th>
+              <th>Articles</th>
+              <th>Processed</th>
+              <th>Failed</th>
+              <th>Health</th>
+              <th>Last Checked</th>
+            </tr>
+          </thead>
+          <tbody>
+            {sources.map((s) => (
+              <tr key={s.id}>
+                <td>{s.name}</td>
+                <td><span className="badge badge-small">{s.category}</span></td>
+                <td>{credBadge(s.credibility)}</td>
+                <td>{s.scrape_freq_min}m</td>
+                <td>{s.article_count ?? 0}</td>
+                <td>{s.processed_count ?? 0}</td>
+                <td>{s.failed_count ?? 0}</td>
+                <td>
+                  {s.consecutive_failures > 0 ? (
+                    <span style={{ color: "var(--red)" }}>
+                      {s.consecutive_failures} failures
+                    </span>
+                  ) : (
+                    <span style={{ color: "var(--green)" }}>OK</span>
+                  )}
+                </td>
+                <td className="muted small">
+                  {s.last_checked
+                    ? new Date(s.last_checked).toLocaleString()
+                    : "Never"}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Knowledge Graph Tab
+// ---------------------------------------------------------------------------
+function KnowledgeTab() {
+  const [graph, setGraph] = useState<KGGraph | null>(null);
+  const [meta, setMeta] = useState<KGMeta | null>(null);
+  const [selectedNode, setSelectedNode] = useState<KGNode | null>(null);
+  const [search, setSearch] = useState("");
+  const [filterType, setFilterType] = useState<string>("");
+  const [filterRelation, setFilterRelation] = useState<string>("");
+  const [loading, setLoading] = useState(false);
+  const [showAddNode, setShowAddNode] = useState(false);
+  const [showAddEdge, setShowAddEdge] = useState(false);
+  const [newNode, setNewNode] = useState({ name: "", entity_type: "company", description: "" });
+  const [newEdge, setNewEdge] = useState({ source_id: 0, target_id: 0, relation: "related_to", sentiment: 0, weight: 1.0 });
+
+  const loadGraph = useCallback(async () => {
+    setLoading(true);
+    try {
+      const params = new URLSearchParams();
+      if (filterType) params.set("entity_type", filterType);
+      if (filterRelation) params.set("relation", filterRelation);
+      const [graphRes, metaRes] = await Promise.all([
+        fetch(`${API}/kg/graph?${params}`),
+        fetch(`${API}/kg/meta`),
+      ]);
+      setGraph(await graphRes.json());
+      setMeta(await metaRes.json());
+    } catch (e) { console.error(e); }
+    setLoading(false);
+  }, [filterType, filterRelation]);
+
+  useEffect(() => { loadGraph(); }, [loadGraph]);
+
+  const loadNodeDetail = async (nodeId: number) => {
+    try {
+      const res = await fetch(`${API}/kg/nodes/${nodeId}`);
+      if (res.ok) setSelectedNode(await res.json());
+    } catch (e) { console.error(e); }
+  };
+
+  const addNode = async () => {
+    if (!newNode.name.trim()) return;
+    await fetch(`${API}/kg/nodes`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(newNode),
+    });
+    setNewNode({ name: "", entity_type: "company", description: "" });
+    setShowAddNode(false);
+    loadGraph();
+  };
+
+  const addEdge = async () => {
+    if (!newEdge.source_id || !newEdge.target_id) return;
+    await fetch(`${API}/kg/edges`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(newEdge),
+    });
+    setNewEdge({ source_id: 0, target_id: 0, relation: "related_to", sentiment: 0, weight: 1.0 });
+    setShowAddEdge(false);
+    loadGraph();
+  };
+
+  const deleteNode = async (nodeId: number) => {
+    await fetch(`${API}/kg/nodes/${nodeId}`, { method: "DELETE" });
+    setSelectedNode(null);
+    loadGraph();
+  };
+
+  const deleteEdge = async (edgeId: number) => {
+    await fetch(`${API}/kg/edges/${edgeId}`, { method: "DELETE" });
+    if (selectedNode) loadNodeDetail(selectedNode.id);
+    loadGraph();
+  };
+
+  const seedGraph = async () => {
+    await fetch(`${API}/kg/seed`, { method: "POST" });
+    loadGraph();
+  };
+
+  const filteredNodes = graph?.nodes.filter((n) => {
+    if (!search) return true;
+    const q = search.toLowerCase();
+    return n.name.toLowerCase().includes(q) ||
+      (n.canonical_name || "").toLowerCase().includes(q);
+  }) ?? [];
+
+  const relationColors: Record<string, string> = {
+    product_of: "#3b82f6",
+    competitor_of: "#ef4444",
+    sector_member: "#8b5cf6",
+    subsidiary_of: "#f59e0b",
+    ticker_of: "#10b981",
+    backed_by: "#6366f1",
+    correlates_with: "#22c55e",
+    inversely_correlated: "#f97316",
+    benefits_from: "#14b8a6",
+    related_to: "#6b7280",
+  };
+
+  const RELATION_GROUPS = {
+    "Structural": ["product_of", "subsidiary_of", "sector_member", "ticker_of", "backed_by"],
+    "Market": ["correlates_with", "inversely_correlated", "benefits_from", "competitor_of"],
+    "Other": ["related_to"],
+  };
+
+  const relationBadge = (rel: string) => (
+    <span className="badge badge-small" style={{
+      background: relationColors[rel] || "#6b7280",
+    }}>{rel}</span>
+  );
+
+  const sentimentIndicator = (val: number) => {
+    if (val > 0.1) return <span className="kg-sent kg-sent-pos" title={`+${val.toFixed(2)}`}>▲ +{val.toFixed(1)}</span>;
+    if (val < -0.1) return <span className="kg-sent kg-sent-neg" title={val.toFixed(2)}>▼ {val.toFixed(1)}</span>;
+    return <span className="kg-sent kg-sent-neu" title={val.toFixed(2)}>● 0</span>;
+  };
+
+  return (
+    <div className="tab-content">
+      <div className="controls-row">
+        <input
+          type="text"
+          placeholder="Search entities..."
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          style={{ minWidth: 180 }}
+        />
+        <label>
+          Type:
+          <select value={filterType} onChange={(e) => setFilterType(e.target.value)}>
+            <option value="">All</option>
+            {meta?.entity_types.map((t) => <option key={t} value={t}>{t}</option>)}
+          </select>
+        </label>
+        <label>
+          Relation:
+          <select value={filterRelation} onChange={(e) => setFilterRelation(e.target.value)}>
+            <option value="">All</option>
+            {meta?.relations.map((r) => <option key={r} value={r}>{r}</option>)}
+          </select>
+        </label>
+        <button onClick={loadGraph} disabled={loading}>Refresh</button>
+        <button onClick={seedGraph}>Re-seed</button>
+        <button onClick={() => setShowAddNode(!showAddNode)}>
+          {showAddNode ? "Cancel" : "+ Node"}
+        </button>
+        <button onClick={() => setShowAddEdge(!showAddEdge)}>
+          {showAddEdge ? "Cancel" : "+ Edge"}
+        </button>
+      </div>
+
+      {/* Add Node form */}
+      {showAddNode && (
+        <div className="card kg-form">
+          <h4>Add Node</h4>
+          <div className="controls-row">
+            <input
+              type="text" placeholder="Name"
+              value={newNode.name}
+              onChange={(e) => setNewNode({ ...newNode, name: e.target.value })}
+            />
+            <select
+              value={newNode.entity_type}
+              onChange={(e) => setNewNode({ ...newNode, entity_type: e.target.value })}
+            >
+              {["company", "sector", "commodity", "currency", "index", "person", "country", "crypto", "unknown"].map(
+                (t) => <option key={t} value={t}>{t}</option>
+              )}
+            </select>
+            <input
+              type="text" placeholder="Description (optional)"
+              value={newNode.description}
+              onChange={(e) => setNewNode({ ...newNode, description: e.target.value })}
+            />
+            <button onClick={addNode}>Create</button>
+          </div>
+        </div>
+      )}
+
+      {/* Add Edge form */}
+      {showAddEdge && graph && (
+        <div className="card kg-form">
+          <h4>Add Relationship</h4>
+          <div className="kg-edge-form-grid">
+            <div className="kg-edge-form-row">
+              <select
+                value={newEdge.source_id}
+                onChange={(e) => setNewEdge({ ...newEdge, source_id: Number(e.target.value) })}
+              >
+                <option value={0}>Source entity...</option>
+                {graph.nodes.map((n) => <option key={n.id} value={n.id}>{n.name} ({n.entity_type})</option>)}
+              </select>
+              <span className="kg-arrow">→</span>
+              <select
+                value={newEdge.target_id}
+                onChange={(e) => setNewEdge({ ...newEdge, target_id: Number(e.target.value) })}
+              >
+                <option value={0}>Target entity...</option>
+                {graph.nodes.map((n) => <option key={n.id} value={n.id}>{n.name} ({n.entity_type})</option>)}
+              </select>
+            </div>
+            <div className="kg-edge-form-row">
+              <select
+                value={newEdge.relation}
+                onChange={(e) => setNewEdge({ ...newEdge, relation: e.target.value })}
+              >
+                {Object.entries(RELATION_GROUPS).map(([group, rels]) => (
+                  <optgroup key={group} label={group}>
+                    {rels.map((r) => <option key={r} value={r}>{r}</option>)}
+                  </optgroup>
+                ))}
+              </select>
+              <div className="kg-sentiment-control">
+                <label className="kg-slider-label">
+                  Sentiment: {sentimentIndicator(newEdge.sentiment)}
+                </label>
+                <input
+                  type="range" min={-1} max={1} step={0.1}
+                  value={newEdge.sentiment}
+                  onChange={(e) => setNewEdge({ ...newEdge, sentiment: Number(e.target.value) })}
+                  className="kg-sentiment-slider"
+                />
+                <div className="kg-slider-labels">
+                  <span>−1 hurts</span>
+                  <span>0 neutral</span>
+                  <span>+1 helps</span>
+                </div>
+              </div>
+              <button onClick={addEdge}>Create</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {graph && (
+        <div className="insight-meta">
+          {graph.nodes.length} nodes · {graph.edges.length} edges
+          {meta && <> · {meta.entity_types.length} types · {meta.relations.length} relation types</>}
+        </div>
+      )}
+
+      <div className="kg-layout">
+        {/* Node list */}
+        <div className="card kg-node-panel">
+          <h3>Entities ({filteredNodes.length})</h3>
+          <div className="entity-list">
+            {filteredNodes.map((n) => (
+              <div key={n.id} className="entity-item">
+                <div
+                  className={`entity-header clickable ${selectedNode?.id === n.id ? "kg-selected" : ""}`}
+                  onClick={() => loadNodeDetail(n.id)}
+                >
+                  <span className="entity-name">{n.name}</span>
+                  {typeBadge(n.entity_type)}
+                  <span className="muted small">{n.edge_count ?? 0} edges</span>
+                  <span className="badge badge-small" style={{
+                    background: n.source === "manual" ? "var(--accent)" : "var(--bg-3)",
+                  }}>{n.source}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Detail panel */}
+        <div className="card kg-detail-panel">
+          {selectedNode ? (
+            <>
+              <div className="kg-detail-header">
+                <h3>{selectedNode.name}</h3>
+                {typeBadge(selectedNode.entity_type)}
+                <button
+                  className="kg-delete-btn"
+                  onClick={() => deleteNode(selectedNode.id)}
+                >Delete</button>
+              </div>
+              {selectedNode.description && (
+                <p className="muted">{selectedNode.description}</p>
+              )}
+              {selectedNode.aliases && selectedNode.aliases.length > 0 && (
+                <div className="kg-aliases">
+                  <span className="muted small">Aliases: </span>
+                  {selectedNode.aliases.map((a, i) => (
+                    <span key={i} className="badge badge-small" style={{ marginRight: 4 }}>{a}</span>
+                  ))}
+                </div>
+              )}
+
+              {/* Outgoing edges */}
+              {selectedNode.edges_out && selectedNode.edges_out.length > 0 && (
+                <div className="kg-edges-section">
+                  <h4>Outgoing ({selectedNode.edges_out.length})</h4>
+                  {selectedNode.edges_out.map((e) => (
+                    <div key={e.id} className="kg-edge-row">
+                      {relationBadge(e.relation)}
+                      {sentimentIndicator(e.sentiment)}
+                      <span
+                        className="kg-edge-target clickable"
+                        onClick={() => loadNodeDetail(e.target_id)}
+                      >
+                        {e.target_name}
+                      </span>
+                      {e.target_type && typeBadge(e.target_type)}
+                      <button
+                        className="kg-edge-delete"
+                        onClick={() => deleteEdge(e.id)}
+                      >×</button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Incoming edges */}
+              {selectedNode.edges_in && selectedNode.edges_in.length > 0 && (
+                <div className="kg-edges-section">
+                  <h4>Incoming ({selectedNode.edges_in.length})</h4>
+                  {selectedNode.edges_in.map((e) => (
+                    <div key={e.id} className="kg-edge-row">
+                      <span
+                        className="kg-edge-target clickable"
+                        onClick={() => loadNodeDetail(e.source_id)}
+                      >
+                        {e.source_name}
+                      </span>
+                      {e.source_type && typeBadge(e.source_type)}
+                      {relationBadge(e.relation)}
+                      {sentimentIndicator(e.sentiment)}
+                      <button
+                        className="kg-edge-delete"
+                        onClick={() => deleteEdge(e.id)}
+                      >×</button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
+          ) : (
+            <p className="muted">Select an entity to view its relationships.</p>
+          )}
+        </div>
+      </div>
+
+      {/* Cross-Impact Matrix */}
+      {graph && graph.edges.length > 0 && (() => {
+        // Build matrix from edges that have nonzero sentiment
+        const sentEdges = graph.edges.filter((e) => Math.abs(e.sentiment) > 0.05);
+        // Collect unique node IDs involved
+        const nodeIds = new Set<number>();
+        sentEdges.forEach((e) => { nodeIds.add(e.source_id); nodeIds.add(e.target_id); });
+        const matrixNodes = graph.nodes
+          .filter((n) => nodeIds.has(n.id))
+          .sort((a, b) => a.name.localeCompare(b.name));
+        // Build lookup: (source_id, target_id) -> sentiment
+        const lookup = new Map<string, { sentiment: number; relation: string }>();
+        sentEdges.forEach((e) => {
+          lookup.set(`${e.source_id}:${e.target_id}`, { sentiment: e.sentiment, relation: e.relation });
+        });
+
+        if (matrixNodes.length < 2) return null;
+
+        return (
+          <div className="card" style={{ marginTop: "1rem" }}>
+            <h3>Cross-Impact Matrix</h3>
+            <p className="muted small">How entities influence each other. Green = positive correlation, Red = negative.</p>
+            <div className="kg-matrix-wrap">
+              <table className="kg-matrix">
+                <thead>
+                  <tr>
+                    <th className="kg-matrix-corner">When ↓ rises…</th>
+                    {matrixNodes.map((n) => (
+                      <th key={n.id} className="kg-matrix-col-header">
+                        <span className="kg-matrix-col-text">{n.name}</span>
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {matrixNodes.map((row) => (
+                    <tr key={row.id}>
+                      <td className="kg-matrix-row-header clickable" onClick={() => loadNodeDetail(row.id)}>
+                        {row.name}
+                        <span className="badge badge-small" style={{ marginLeft: 4, fontSize: "0.6rem" }}>{row.entity_type}</span>
+                      </td>
+                      {matrixNodes.map((col) => {
+                        if (row.id === col.id) return <td key={col.id} className="kg-matrix-self">—</td>;
+                        const cell = lookup.get(`${row.id}:${col.id}`);
+                        if (!cell) return <td key={col.id} className="kg-matrix-empty"></td>;
+                        const bg = cell.sentiment > 0
+                          ? `rgba(34,197,94,${Math.abs(cell.sentiment) * 0.5})`
+                          : `rgba(239,68,68,${Math.abs(cell.sentiment) * 0.5})`;
+                        return (
+                          <td key={col.id} className="kg-matrix-cell" style={{ background: bg }}
+                            title={`${row.name} → ${col.name}: ${cell.relation} (${cell.sentiment > 0 ? "+" : ""}${cell.sentiment.toFixed(1)})`}
+                          >
+                            {cell.sentiment > 0 ? "+" : ""}{cell.sentiment.toFixed(1)}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Edge table */}
+      {graph && graph.edges.length > 0 && (
+        <div className="card" style={{ marginTop: "1rem" }}>
+          <h3>All Relationships ({graph.edges.length})</h3>
+          <div className="signals-table">
+            <table>
+              <thead>
+                <tr>
+                  <th>Source</th>
+                  <th>Relation</th>
+                  <th>Sentiment</th>
+                  <th>Target</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {graph.edges.map((e) => (
+                  <tr key={e.id}>
+                    <td
+                      className="clickable"
+                      onClick={() => loadNodeDetail(e.source_id)}
+                    >
+                      {e.source_name}
+                      {e.source_type && <> {typeBadge(e.source_type)}</>}
+                    </td>
+                    <td>{relationBadge(e.relation)}</td>
+                    <td>{sentimentIndicator(e.sentiment)}</td>
+                    <td
+                      className="clickable"
+                      onClick={() => loadNodeDetail(e.target_id)}
+                    >
+                      {e.target_name}
+                      {e.target_type && <> {typeBadge(e.target_type)}</>}
+                    </td>
+                    <td>
+                      <button
+                        className="kg-edge-delete"
+                        onClick={() => deleteEdge(e.id)}
+                      >×</button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// App
+// ---------------------------------------------------------------------------
+export default function App() {
+  const [tab, setTab] = useState<Tab>("dashboard");
 
   return (
     <div className="app">
-      <header className="page-header">
-        <h1>Article Scraper</h1>
-        <p>
-          Meridian-style: RSS feeds → scrape → Latest. Keyword search uses{" "}
-          <code
-            style={{
-              background: "var(--surface)",
-              padding: "2px 6px",
-              borderRadius: 4,
-            }}
-          >
-            sources.json
-          </code>
-          .
-        </p>
-      </header>
-
-      <nav className="tabs">
-        <button
-          type="button"
-          className={`tab ${tab === "latest" ? "active" : ""}`}
-          onClick={() => setTab("latest")}
-        >
-          Latest
-        </button>
-        <button
-          type="button"
-          className={`tab ${tab === "search" ? "active" : ""}`}
-          onClick={() => setTab("search")}
-        >
-          Search
-        </button>
-        <button
-          type="button"
-          className={`tab ${tab === "rss" ? "active" : ""}`}
-          onClick={() => setTab("rss")}
-        >
-          RSS Pipeline
-        </button>
-        <button
-          type="button"
-          className={`tab ${tab === "insights" ? "active" : ""}`}
-          onClick={() => setTab("insights")}
-        >
-          Insights
-        </button>
-        <button
-          type="button"
-          className={`tab ${tab === "reports" ? "active" : ""}`}
-          onClick={() => setTab("reports")}
-        >
-          Reports
-        </button>
-        <button
-          type="button"
-          className={`tab ${tab === "config" ? "active" : ""}`}
-          onClick={() => setTab("config")}
-        >
-          Config
-        </button>
-      </nav>
-
-      {error && <div className="alert alert-error">{error}</div>}
-      {toast && (
-        <Toast
-          message={toast.message}
-          type={toast.type}
-          onDismiss={dismissToast}
-        />
-      )}
-
-      {tab === "latest" && (
-        <div className="card">
-          <h2 className="card-title">Latest from Meridian sources</h2>
-          <p style={{ color: "var(--muted)", fontSize: 14, marginBottom: 16 }}>
-            Recently scraped articles from RSS feeds (BBC, Reuters, Guardian,
-            NYT, etc.). Run ingest + process in RSS Pipeline to populate.
-          </p>
-          <div
-            style={{
-              display: "flex",
-              gap: 8,
-              marginBottom: 16,
-              flexWrap: "wrap",
-            }}
-          >
+      <header className="app-header">
+        <h1 className="app-title">Elyot</h1>
+        <span className="app-subtitle">Market Sentiment Engine</span>
+        <nav className="tabs">
+          {(["dashboard", "keywords", "insights", "signals", "articles", "sources", "knowledge"] as Tab[]).map((t) => (
             <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={loadLatest}
-              disabled={latestLoading}
+              key={t}
+              className={`tab-btn ${tab === t ? "active" : ""}`}
+              onClick={() => setTab(t)}
             >
-              {latestLoading ? "Loading…" : "Refresh"}
+              {t.charAt(0).toUpperCase() + t.slice(1)}
             </button>
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              onClick={exportLatest}
-            >
-              Export JSONL (ML)
-            </button>
-          </div>
-          {latestArticles.length === 0 && !latestLoading && (
-            <p style={{ color: "var(--muted)" }}>
-              No scraped articles yet. Go to RSS Pipeline → Run ingest → Enqueue
-              for process.
-            </p>
-          )}
-          {latestArticles.map((a) => (
-            <article key={a.url} className="article-card">
-              <div className="article-meta">
-                <CredibilityBadge credibility={a.credibility} />
-                {a.source && (
-                  <span style={{ fontSize: 13, color: "var(--muted)" }}>
-                    {a.source}
-                  </span>
-                )}
-              </div>
-              <h2 className="article-title">
-                <a href={a.url} target="_blank" rel="noopener noreferrer">
-                  {a.title}
-                </a>
-              </h2>
-              <p className="article-excerpt">{a.text}</p>
-            </article>
           ))}
-        </div>
-      )}
-
-      {tab === "search" && (
-        <>
-          <form onSubmit={handleScrape} className="card">
-            <h2 className="card-title">Keyword search</h2>
-            <div className="form-row">
-              <div
-                className="form-group"
-                style={{ flex: "1 1 220px", minWidth: 0 }}
-              >
-                <label htmlFor="keyword">Keyword or phrase</label>
-                <input
-                  id="keyword"
-                  type="text"
-                  className="input"
-                  value={keyword}
-                  onChange={(e) => setKeyword(e.target.value)}
-                  placeholder="e.g. ethereum, AI regulation"
-                  required
-                  style={{ width: "100%" }}
-                />
-              </div>
-              <div className="form-group">
-                <label htmlFor="max">Max results</label>
-                <input
-                  id="max"
-                  type="number"
-                  className="input"
-                  min={1}
-                  max={20}
-                  value={max}
-                  onChange={(e) => setMax(Number(e.target.value))}
-                />
-              </div>
-              <div style={{ display: "flex", alignItems: "flex-end", gap: 12 }}>
-                <label className="checkbox-group">
-                  <input
-                    type="checkbox"
-                    checked={whitelistOnly}
-                    onChange={(e) => setWhitelistOnly(e.target.checked)}
-                  />
-                  Exact sources only
-                </label>
-                <button
-                  type="submit"
-                  className="btn btn-primary"
-                  disabled={loading}
-                >
-                  {loading ? "Searching…" : "Search"}
-                </button>
-              </div>
-            </div>
-
-            <details className="collapsible">
-              <summary>Advanced options</summary>
-              <div className="collapsible-content">
-                <div className="form-row">
-                  <div className="form-group">
-                    <label htmlFor="concurrency">Concurrency</label>
-                    <input
-                      id="concurrency"
-                      type="number"
-                      className="input"
-                      min={1}
-                      max={20}
-                      value={concurrency}
-                      onChange={(e) => setConcurrency(Number(e.target.value))}
-                    />
-                  </div>
-                  <div className="form-group">
-                    <label htmlFor="timeout">Timeout per URL (s)</label>
-                    <input
-                      id="timeout"
-                      type="number"
-                      className="input"
-                      min={5}
-                      max={120}
-                      value={timeoutPerUrl}
-                      onChange={(e) => setTimeoutPerUrl(Number(e.target.value))}
-                    />
-                  </div>
-                  {whitelistOnly && (
-                    <>
-                      <div className="form-group">
-                        <label htmlFor="wl-search">Whitelist search size</label>
-                        <input
-                          id="wl-search"
-                          type="number"
-                          className="input"
-                          min={10}
-                          max={100}
-                          value={whitelistSearchSize}
-                          onChange={(e) =>
-                            setWhitelistSearchSize(
-                              e.target.value === ""
-                                ? ""
-                                : Number(e.target.value),
-                            )
-                          }
-                          placeholder="Optional"
-                          style={{ width: 90 }}
-                        />
-                      </div>
-                      <div className="form-group">
-                        <label htmlFor="wl-scrape">Whitelist scrape cap</label>
-                        <input
-                          id="wl-scrape"
-                          type="number"
-                          className="input"
-                          min={5}
-                          max={50}
-                          value={whitelistScrapeCandidates}
-                          onChange={(e) =>
-                            setWhitelistScrapeCandidates(
-                              e.target.value === ""
-                                ? ""
-                                : Number(e.target.value),
-                            )
-                          }
-                          placeholder="Optional"
-                          style={{ width: 90 }}
-                        />
-                      </div>
-                    </>
-                  )}
-                </div>
-              </div>
-            </details>
-          </form>
-
-          {sources && (
-            <details className="collapsible card">
-              <summary>
-                Source tiers (
-                {sources.high_credibility.length +
-                  sources.medium_credibility.length +
-                  sources.low_credibility.length}{" "}
-                domains)
-              </summary>
-              <div className="collapsible-content" style={{ marginTop: 12 }}>
-                <div style={{ marginBottom: 12 }}>
-                  <strong style={{ color: "var(--high)" }}>High:</strong>{" "}
-                  {sources.high_credibility.join(", ")}
-                </div>
-                <div style={{ marginBottom: 12 }}>
-                  <strong style={{ color: "var(--medium)" }}>Medium:</strong>{" "}
-                  {sources.medium_credibility.join(", ")}
-                </div>
-                <div>
-                  <strong style={{ color: "var(--low)" }}>Low:</strong>{" "}
-                  {sources.low_credibility.join(", ")}
-                </div>
-              </div>
-            </details>
-          )}
-
-          <section>
-            {articles.length > 0 && (
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 12,
-                  marginBottom: 16,
-                  flexWrap: "wrap",
-                }}
-              >
-                <p style={{ color: "var(--muted)", margin: 0, fontSize: 14 }}>
-                  {articles.length} article(s)
-                </p>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  onClick={exportSearchResults}
-                >
-                  Export JSONL (ML)
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => generateInsights(articles)}
-                  disabled={insightsLoading}
-                >
-                  {insightsLoading ? "Generating…" : "Generate insights"}
-                </button>
-              </div>
-            )}
-            {articles.map((a) => (
-              <article key={a.url} className="article-card">
-                <div className="article-meta">
-                  <CredibilityBadge credibility={a.credibility} />
-                  {a.source && (
-                    <span style={{ fontSize: 13, color: "var(--muted)" }}>
-                      {a.source}
-                    </span>
-                  )}
-                </div>
-                <h2 className="article-title">
-                  <a href={a.url} target="_blank" rel="noopener noreferrer">
-                    {a.title}
-                  </a>
-                </h2>
-                <p className="article-excerpt">
-                  {a.text.slice(0, 280)}
-                  {a.text.length > 280 ? "…" : ""}
-                </p>
-              </article>
-            ))}
-          </section>
-        </>
-      )}
-
-      {tab === "insights" && (
-        <div className="card">
-          <h2 className="card-title">Insights from multiple sources</h2>
-          <p style={{ color: "var(--muted)", fontSize: 14, marginBottom: 16 }}>
-            ML pipeline: TF-IDF word relevance, phrase retrieval, VADER sentiment.
-            Generate from search results (Search tab) or from Latest (RSS pipeline).
-          </p>
-          <div style={{ display: "flex", gap: 16, alignItems: "center", flexWrap: "wrap", marginBottom: 16 }}>
-            <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
-              <input
-                type="checkbox"
-                checked={insightsIncludeSteps}
-                onChange={(e) => setInsightsIncludeSteps(e.target.checked)}
-              />
-              <span>Include step debug output</span>
-            </label>
-            <details style={{ fontSize: 13 }}>
-              <summary style={{ cursor: "pointer", color: "var(--muted)" }}>Word tuning</summary>
-              <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 8 }}>
-                <div>
-                  <label style={{ display: "block", marginBottom: 4 }}>Extra stop words (comma-separated)</label>
-                  <input
-                    type="text"
-                    placeholder="e.g. said, according, news"
-                    value={insightsExtraStopWords}
-                    onChange={(e) => setInsightsExtraStopWords(e.target.value)}
-                    style={{ width: "100%", maxWidth: 280, padding: "6px 10px", borderRadius: 6, border: "1px solid var(--border)" }}
-                  />
-                </div>
-                <div>
-                  <label style={{ display: "block", marginBottom: 4 }}>Exclude words in &gt; % of docs (max_df_pct)</label>
-                  <input
-                    type="number"
-                    min={50}
-                    max={100}
-                    placeholder="85"
-                    value={insightsMaxDfPct}
-                    onChange={(e) => setInsightsMaxDfPct(e.target.value === "" ? "" : Number(e.target.value))}
-                    style={{ width: 80, padding: "6px 10px", borderRadius: 6, border: "1px solid var(--border)" }}
-                  />
-                </div>
-              </div>
-            </details>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => generateInsights()}
-              disabled={insightsLoading}
-            >
-              {insightsLoading ? "Generating…" : "Generate from Latest"}
-            </button>
-          </div>
-          {insights && (
-            <div style={{ marginTop: 24 }}>
-              {insights.top_words && insights.top_words.length > 0 ? (
-                <div style={{ marginBottom: 20 }} ref={insightsWordsRef}>
-                  <div className="config-section-title">Top words (TF-IDF)</div>
-                  <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center", marginBottom: 12 }}>
-                    <input
-                      type="text"
-                      placeholder="Filter words…"
-                      value={insightsWordFilter}
-                      onChange={(e) => setInsightsWordFilter(e.target.value)}
-                      style={{ padding: "6px 10px", borderRadius: 6, border: "1px solid var(--border)", width: 140, fontSize: 13 }}
-                    />
-                    <select
-                      value={insightsTopN}
-                      onChange={(e) => setInsightsTopN(e.target.value === "all" ? "all" : Number(e.target.value))}
-                      style={{ padding: "6px 10px", borderRadius: 6, border: "1px solid var(--border)", fontSize: 13 }}
-                    >
-                      <option value={10}>Top 10</option>
-                      <option value={20}>Top 20</option>
-                      <option value={50}>Top 50</option>
-                      <option value="all">All</option>
-                    </select>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => insightsWordsRef.current?.querySelectorAll("details").forEach((d) => d.setAttribute("open", ""))}
-                    >
-                      Expand all
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={() => insightsWordsRef.current?.querySelectorAll("details").forEach((d) => d.removeAttribute("open"))}
-                    >
-                      Collapse all
-                    </button>
-                    {insightsHiddenWords.size > 0 && (
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => setInsightsHiddenWords(new Set())}
-                      >
-                        Show hidden ({insightsHiddenWords.size})
-                      </button>
-                    )}
-                  </div>
-                  {insights.top_words
-                    .filter((w) => !insightsHiddenWords.has(w.word))
-                    .filter((w) => !insightsWordFilter || w.word.toLowerCase().includes(insightsWordFilter.toLowerCase()))
-                    .slice(0, insightsTopN === "all" ? undefined : insightsTopN)
-                    .map((w) => (
-                    <details
-                      key={w.word}
-                      className="collapsible"
-                      style={{ marginBottom: 12 }}
-                    >
-                      <summary style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                        <strong>{w.word}</strong>{" "}
-                        <span style={{ color: "var(--muted)", fontSize: 13 }}>
-                          score {w.tfidf_score.toFixed(3)}
-                          {w.phrases.length > 0 &&
-                            ` · ${w.phrases.length} phrase(s)`}
-                        </span>
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm"
-                          style={{ marginLeft: "auto", padding: "2px 6px", fontSize: 11 }}
-                          onClick={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            setInsightsHiddenWords((prev) => new Set(prev).add(w.word));
-                          }}
-                          title="Hide word"
-                        >
-                          ×
-                        </button>
-                      </summary>
-                      <div
-                        className="collapsible-content"
-                        style={{ marginTop: 8 }}
-                      >
-                        {(() => {
-                          const bySource = w.phrases.reduce(
-                            (acc, p) => {
-                              (acc[p.source] ??= []).push(p);
-                              return acc;
-                            },
-                            {} as Record<string, typeof w.phrases>,
-                          );
-                          return Object.entries(bySource)
-                            .sort(([a], [b]) => a.localeCompare(b))
-                            .map(([source, phrases]) => (
-                            <div
-                              key={source}
-                              style={{
-                                marginBottom: 16,
-                                paddingBottom: 16,
-                                borderBottom: "1px solid var(--border)",
-                              }}
-                            >
-                              <div
-                                style={{
-                                  fontSize: 12,
-                                  color: "var(--muted)",
-                                  fontWeight: 600,
-                                  marginBottom: 8,
-                                  textTransform: "uppercase",
-                                  letterSpacing: "0.5px",
-                                }}
-                              >
-                                {source}
-                              </div>
-                              {phrases.map((p, i) => {
-                                const parts = p.phrase.split(
-                                  new RegExp(`(${w.word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, "gi"),
-                                );
-                                return (
-                                  <div
-                                    key={i}
-                                    style={{
-                                      padding: "8px 0",
-                                      borderBottom:
-                                        i < phrases.length - 1
-                                          ? "1px solid var(--border)"
-                                          : "none",
-                                    }}
-                                  >
-                                    <p style={{ margin: "0 0 4px", fontSize: 14 }}>
-                                      {parts.map((part, j) =>
-                                        part.toLowerCase() === w.word.toLowerCase() ? (
-                                          <mark
-                                            key={j}
-                                            style={{
-                                              background: "var(--accent)",
-                                              color: "var(--bg)",
-                                              padding: "0 2px",
-                                              borderRadius: 2,
-                                            }}
-                                          >
-                                            {part}
-                                          </mark>
-                                        ) : (
-                                          part
-                                        ),
-                                      )}
-                                    </p>
-                                    <span
-                                      className={
-                                        p.sentiment.label === "positive"
-                                          ? "badge badge-high"
-                                          : p.sentiment.label === "negative"
-                                            ? "badge badge-low"
-                                            : "badge badge-medium"
-                                      }
-                                      style={{ fontSize: 11 }}
-                                    >
-                                      {p.sentiment.label}
-                                    </span>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          ));
-                        })()}
-                      </div>
-                    </details>
-                  ))}
-                </div>
-              ) : (
-                <p style={{ color: "var(--muted)" }}>
-                  No significant words found. Ensure articles have content.
-                </p>
-              )}
-              {(insights.article_count != null ||
-                insights.source_count != null) && (
-                <p
-                  style={{ color: "var(--muted)", fontSize: 13, marginTop: 16 }}
-                >
-                  Analyzed {insights.article_count ?? 0} articles from{" "}
-                  {insights.source_count ?? 0} sources.
-                </p>
-              )}
-              {insights.steps && (
-                <details className="collapsible" style={{ marginTop: 20 }}>
-                  <summary className="config-section-title">Step debug output</summary>
-                  <div style={{ marginTop: 12, display: "flex", flexDirection: "column", gap: 20 }}>
-                    {insights.steps.step1_tfidf && (
-                      <div>
-                        <div style={{ fontWeight: 600, marginBottom: 8 }}>Step 1: TF-IDF (cross-relevance)</div>
-                        <pre style={{ fontSize: 12, overflow: "auto", maxHeight: 300, padding: 12, background: "var(--bg-soft)", borderRadius: 6 }}>
-                          {JSON.stringify(insights.steps.step1_tfidf, null, 2)}
-                        </pre>
-                      </div>
-                    )}
-                    {insights.steps.step2_phrases && (
-                      <div>
-                        <div style={{ fontWeight: 600, marginBottom: 8 }}>Step 2: Phrase retrieval</div>
-                        <pre style={{ fontSize: 12, overflow: "auto", maxHeight: 300, padding: 12, background: "var(--bg-soft)", borderRadius: 6 }}>
-                          {JSON.stringify(insights.steps.step2_phrases, null, 2)}
-                        </pre>
-                      </div>
-                    )}
-                    {insights.steps.step3_sentiment && (
-                      <div>
-                        <div style={{ fontWeight: 600, marginBottom: 8 }}>Step 3: VADER sentiment</div>
-                        <pre style={{ fontSize: 12, overflow: "auto", maxHeight: 300, padding: 12, background: "var(--bg-soft)", borderRadius: 6 }}>
-                          {JSON.stringify(insights.steps.step3_sentiment, null, 2)}
-                        </pre>
-                      </div>
-                    )}
-                  </div>
-                </details>
-              )}
-              {insights.top_words &&
-                insights.top_words.length > 0 && (
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    style={{ marginTop: 12 }}
-                    onClick={async () => {
-                      try {
-                        const lines = insights.top_words.flatMap((w) => [
-                          `## ${w.word} (${w.tfidf_score.toFixed(3)})`,
-                          ...w.phrases.map(
-                            (p) =>
-                              `- ${p.phrase} [${p.source}] (${p.sentiment.label})`,
-                          ),
-                        ]);
-                        const content = lines.join("\n");
-                        await fetch(`${API}/reports`, {
-                          method: "POST",
-                          headers: { "Content-Type": "application/json" },
-                          body: JSON.stringify({
-                            title: `Insights ${new Date().toISOString().slice(0, 10)}`,
-                            content,
-                            total_articles: insights.article_count ?? 0,
-                            total_sources: insights.source_count ?? 0,
-                            used_articles: insights.article_count ?? 0,
-                            used_sources: insights.source_count ?? 0,
-                            tldr: `Top ${insights.top_words.length} words by TF-IDF`,
-                            model_author: "ml-insights",
-                          }),
-                        });
-                        showToast("Saved as report", "success");
-                      } catch {
-                        showToast("Failed to save report", "error");
-                      }
-                    }}
-                  >
-                    Save as report
-                  </button>
-                )}
-            </div>
-          )}
-        </div>
-      )}
-
-      {tab === "rss" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
-          <div className="card">
-            <h2 className="card-title">Pipeline actions</h2>
-            <div className="form-row">
-              <div className="form-group">
-                <label>Run ingest</label>
-                <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={runIngest}
-                  >
-                    Run ingest
-                  </button>
-                  <input
-                    type="number"
-                    className="input"
-                    min={1}
-                    placeholder="Limit sources (optional)"
-                    value={ingestLimit}
-                    onChange={(e) =>
-                      setIngestLimit(
-                        e.target.value === "" ? "" : Number(e.target.value),
-                      )
-                    }
-                    style={{ width: 140 }}
-                  />
-                </div>
-              </div>
-              <div className="form-group">
-                <label>Enqueue for process</label>
-                <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={runProcess}
-                  >
-                    Enqueue
-                  </button>
-                  <input
-                    type="number"
-                    className="input"
-                    min={1}
-                    max={200}
-                    value={processLimit}
-                    onChange={(e) => setProcessLimit(Number(e.target.value))}
-                    title="Limit"
-                  />
-                </div>
-              </div>
-              <div className="form-group">
-                <label>Queue</label>
-                <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    onClick={loadQueue}
-                  >
-                    Refresh
-                  </button>
-                  {queueSize !== null && (
-                    <span style={{ color: "var(--muted)", fontSize: 14 }}>
-                      Size:{" "}
-                      <strong style={{ color: "var(--text)" }}>
-                        {queueSize}
-                      </strong>
-                    </span>
-                  )}
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div className="card">
-            <h2 className="card-title">Feeds ({feeds.length})</h2>
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={loadFeeds}
-              style={{ marginBottom: 12 }}
-            >
-              Refresh feeds
-            </button>
-            <div className="list-compact">
-              {feeds.slice(0, 30).map((f) => (
-                <div key={f.id} className="list-item">
-                  <strong>{f.name}</strong>
-                  {f.article_count_7d != null && (
-                    <span style={{ color: "var(--muted)" }}>
-                      (7d: {f.article_count_7d})
-                    </span>
-                  )}
-                </div>
-              ))}
-              {feeds.length > 30 && (
-                <p
-                  style={{
-                    color: "var(--muted)",
-                    marginTop: 8,
-                    padding: "8px 0",
-                  }}
-                >
-                  … and {feeds.length - 30} more
-                </p>
-              )}
-            </div>
-          </div>
-
-          <div className="card">
-            <h2 className="card-title">Ingested items</h2>
-            <div
-              style={{
-                marginBottom: 12,
-                display: "flex",
-                gap: 8,
-                alignItems: "center",
-              }}
-            >
-              <div className="form-group" style={{ marginBottom: 0 }}>
-                <label>Status filter</label>
-                <select
-                  className="select"
-                  value={ingestedStatus}
-                  onChange={(e) => setIngestedStatus(e.target.value)}
-                >
-                  <option value="">All</option>
-                  <option value="NEW">NEW</option>
-                  <option value="PROCESSED">PROCESSED</option>
-                  <option value="FAILED_FETCH">FAILED_FETCH</option>
-                </select>
-              </div>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={loadIngested}
-                style={{ alignSelf: "flex-end" }}
-              >
-                Refresh
-              </button>
-            </div>
-            <div className="list-compact">
-              {ingested.map((i) => (
-                <div key={i.id} className="list-item">
-                  <span style={{ color: "var(--muted)" }}>#{i.id}</span>
-                  <span style={{ fontWeight: 600 }}>
-                    {i.display_title || "Untitled"}
-                  </span>
-                  <span className="status-badge">{i.status}</span>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {tab === "reports" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
-          <div className="card">
-            <h2 className="card-title">Last report</h2>
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={loadLastReport}
-              style={{ marginBottom: 12 }}
-            >
-              Load last report
-            </button>
-            {lastReport ? (
-              <div style={{ fontSize: 14 }}>
-                <strong>{lastReport.title}</strong>
-                <span style={{ color: "var(--muted)", marginLeft: 8 }}>
-                  — {lastReport.created_at}
-                </span>
-              </div>
-            ) : (
-              <p style={{ color: "var(--muted)" }}>No report or not loaded.</p>
-            )}
-          </div>
-          <div className="card">
-            <h2 className="card-title">Reports</h2>
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={loadReports}
-              style={{ marginBottom: 12 }}
-            >
-              Refresh
-            </button>
-            <div className="list-compact">
-              {reports.map((r) => (
-                <div key={r.id} className="list-item">
-                  {r.title}{" "}
-                  <span style={{ color: "var(--muted)" }}>
-                    — {r.created_at}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </div>
-          <div className="card">
-            <h2 className="card-title">Events by date</h2>
-            <div className="form-row">
-              <div className="form-group">
-                <label htmlFor="events-date">Date</label>
-                <input
-                  id="events-date"
-                  type="date"
-                  className="input"
-                  value={eventsDate}
-                  onChange={(e) => setEventsDate(e.target.value)}
-                  style={{ width: 160 }}
-                />
-              </div>
-              <div className="form-group">
-                <label>&nbsp;</label>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={loadEvents}
-                >
-                  Load events
-                </button>
-              </div>
-            </div>
-            {events && (
-              <p style={{ color: "var(--muted)", fontSize: 14 }}>
-                {events.events.length} events in range.
-              </p>
-            )}
-          </div>
-        </div>
-      )}
-
-      {tab === "config" && (
-        <div className="card">
-          <h2 className="card-title">Pipeline config (read-only)</h2>
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            onClick={() =>
-              fetch(`${API}/config`)
-                .then((r) => r.json())
-                .then(setConfig)
-            }
-            style={{ marginBottom: 16 }}
-          >
-            Refresh
-          </button>
-          {config ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
-              <div className="config-section">
-                <div className="config-section-title">Scrape</div>
-                <div className="config-grid">
-                  <div className="config-item">
-                    <strong>Timeout per URL</strong>
-                    <span>{config.scrape.timeout_per_url}s</span>
-                  </div>
-                  <div className="config-item">
-                    <strong>Concurrency max</strong>
-                    <span>{config.scrape.concurrency_max}</span>
-                  </div>
-                  <div className="config-item">
-                    <strong>Whitelist search size</strong>
-                    <span>{config.scrape.whitelist_search_size}</span>
-                  </div>
-                  <div className="config-item">
-                    <strong>Whitelist scrape cap</strong>
-                    <span>{config.scrape.whitelist_scrape_candidates}</span>
-                  </div>
-                  <div className="config-item">
-                    <strong>Retries</strong>
-                    <span>{config.scrape.retries}</span>
-                  </div>
-                  <div className="config-item">
-                    <strong>Domain cooldown</strong>
-                    <span>{config.scrape.domain_cooldown_s}s</span>
-                  </div>
-                </div>
-              </div>
-              <div className="config-section">
-                <div className="config-section-title">RSS & worker</div>
-                <div className="config-grid">
-                  <div className="config-item">
-                    <strong>Scheduler interval</strong>
-                    <span>{config.rss.scheduler_interval_minutes} min</span>
-                  </div>
-                  <div className="config-item">
-                    <strong>Process default limit</strong>
-                    <span>{config.rss.process_default_limit}</span>
-                  </div>
-                  <div className="config-item">
-                    <strong>Worker scrape timeout</strong>
-                    <span>{config.rss.worker_scrape_timeout}s</span>
-                  </div>
-                  <div className="config-item">
-                    <strong>Browser timeout</strong>
-                    <span>{config.rss.worker_browser_timeout_ms}ms</span>
-                  </div>
-                </div>
-              </div>
-              <div className="config-section">
-                <div className="config-section-title">LLM & embeddings</div>
-                <div className="config-grid">
-                  <div className="config-item">
-                    <strong>LLM representation</strong>
-                    <span>
-                      {config.llm.enable_llm_representation ? "On" : "Off"}
-                    </span>
-                  </div>
-                  <div className="config-item">
-                    <strong>Gemini model</strong>
-                    <span>{config.llm.gemini_model}</span>
-                  </div>
-                  <div className="config-item">
-                    <strong>OpenAI model</strong>
-                    <span>{config.llm.openai_model}</span>
-                  </div>
-                  <div className="config-item">
-                    <strong>Embedding model</strong>
-                    <span>{config.llm.embedding_model}</span>
-                  </div>
-                  <div className="config-item">
-                    <strong>Embedding service</strong>
-                    <span>
-                      {config.llm.embedding_service_used ? "Yes" : "No"}
-                    </span>
-                  </div>
-                </div>
-              </div>
-            </div>
-          ) : (
-            <p style={{ color: "var(--muted)" }}>Load failed or not loaded.</p>
-          )}
-        </div>
-      )}
+        </nav>
+      </header>
+      <main>
+        {tab === "dashboard" && <DashboardTab />}
+        {tab === "keywords" && <KeywordsTab />}
+        {tab === "insights" && <InsightsTab />}
+        {tab === "signals" && <SignalsTab />}
+        {tab === "articles" && <ArticlesTab />}
+        {tab === "sources" && <SourcesTab />}
+        {tab === "knowledge" && <KnowledgeTab />}
+      </main>
     </div>
   );
 }

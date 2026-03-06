@@ -24,3 +24,4 @@ frontend/.mypy_cache
 frontend/.pytest_cache
 frontend/.ruff_cache
 frontend/.mypy_cache
+ollama_call

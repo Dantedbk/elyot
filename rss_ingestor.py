@@ -1,100 +1,143 @@
 """
-RSS ingestor (Meridian-style): fetch feeds, parse, store new items, return IDs for queue.
+RSS ingestor — fetch and parse feeds, insert new articles.
+Handles feed health tracking (consecutive failures), URL deduplication via hash,
+and configurable polling intervals per source.
 """
 
-import random
-import time
-from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
+import logging
+import re
+from datetime import datetime, timezone
+from urllib.parse import urlparse, urlencode, parse_qs, urlunparse
 
 import feedparser
 import requests
 
-from database import (
-    get_sources_due,
-    insert_ingested_items,
-    update_source_last_checked,
+import database as db
+
+log = logging.getLogger(__name__)
+
+# User-agent rotation
+_USER_AGENTS = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 Safari/17.0",
+    "Mozilla/5.0 (X11; Linux x86_64; rv:121.0) Gecko/20100101 Firefox/121.0",
+]
+_ua_idx = 0
+
+# Tracking param patterns to strip from URLs
+_TRACKING_PARAMS = re.compile(
+    r"^(utm_|fbclid|gclid|mc_|_ga|ref|source|__twitter|__hn)", re.IGNORECASE
 )
 
-USER_AGENTS = [
-    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-]
-TRACKING_PARAMS = frozenset({"utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "fbclid", "gclid"})
+
+def _rotate_ua() -> str:
+    global _ua_idx
+    ua = _USER_AGENTS[_ua_idx % len(_USER_AGENTS)]
+    _ua_idx += 1
+    return ua
 
 
-def _clean_url(url: str) -> str:
-    try:
-        p = urlparse(url)
-        q = parse_qs(p.query, keep_blank_values=True)
-        q_clean = {k: v for k, v in q.items() if k.lower() not in TRACKING_PARAMS}
-        new_query = urlencode(q_clean, doseq=True)
-        return urlunparse((p.scheme, p.netloc, p.path, p.params, new_query, p.fragment))
-    except Exception:
-        return url
+def clean_url(url: str) -> str:
+    """Strip tracking params and fragments from URL."""
+    parsed = urlparse(url)
+    params = parse_qs(parsed.query, keep_blank_values=False)
+    cleaned = {k: v for k, v in params.items() if not _TRACKING_PARAMS.match(k)}
+    return urlunparse((
+        parsed.scheme, parsed.netloc, parsed.path,
+        parsed.params, urlencode(cleaned, doseq=True), ""
+    ))
 
 
-def _parse_feed(xml: str, feed_url: str) -> list[dict]:
-    """Parse RSS/Atom XML into list of {id, link, title, published_at}."""
-    parsed = feedparser.parse(xml)
-    out = []
-    for e in parsed.entries:
-        link = getattr(e, "link", None) or (e.get("links") or [{}])[0].get("href")
-        if not link:
-            continue
-        link = _clean_url(link.strip())
-        item_id = getattr(e, "id", None) or getattr(e, "guid", None) or link
-        if isinstance(item_id, dict):
-            item_id = item_id.get("content", link)
-        title = (e.get("title") or "").strip() or "Untitled"
-        pub = e.get("published_parsed") or e.get("updated_parsed")
-        published_at = None
-        if pub:
+def _parse_published(entry: dict) -> str | None:
+    """Extract and normalize published date from feed entry."""
+    for field in ("published_parsed", "updated_parsed"):
+        ts = entry.get(field)
+        if ts:
             try:
-                published_at = time.strftime("%Y-%m-%d %H:%M:%S", pub)
+                dt = datetime(*ts[:6], tzinfo=timezone.utc)
+                return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
             except Exception:
                 pass
-        out.append({"id": str(item_id), "link": link, "title": title, "published_at": published_at})
-    return out
+    for field in ("published", "updated"):
+        raw = entry.get(field)
+        if raw:
+            return raw[:50]
+    return None
 
 
-def fetch_feed(feed_url: str) -> str | None:
-    """Fetch feed XML; return None on failure."""
+def fetch_feed(feed_url: str, timeout: int = 15) -> str | None:
+    """Fetch raw XML from feed URL."""
     try:
-        r = requests.get(
+        resp = requests.get(
             feed_url,
-            headers={"User-Agent": random.choice(USER_AGENTS), "Referer": "https://www.google.com/"},
-            timeout=30,
+            headers={"User-Agent": _rotate_ua()},
+            timeout=timeout,
         )
-        r.raise_for_status()
-        return r.text
-    except requests.RequestException:
+        resp.raise_for_status()
+        return resp.text
+    except requests.RequestException as e:
+        log.warning("Feed fetch failed %s: %s", feed_url, e)
         return None
 
 
+def parse_feed(xml: str) -> list[dict]:
+    """Parse RSS/Atom XML into list of article dicts."""
+    feed = feedparser.parse(xml)
+    items = []
+    for entry in feed.entries:
+        link = entry.get("link", "").strip()
+        if not link:
+            continue
+        link = clean_url(link)
+        title = entry.get("title", "").strip()
+        published_at = _parse_published(entry)
+        items.append({
+            "url": link,
+            "title": title or None,
+            "published_at": published_at,
+        })
+    return items
+
+
 def ingest_source(source: dict) -> list[int]:
-    """
-    Fetch one source's feed, parse, insert new items. Update last_checked.
-    Returns list of newly inserted ingested_items ids.
-    """
+    """Fetch one feed, parse, insert new articles. Returns list of new article IDs."""
+    source_id = source["id"]
     feed_url = source["feed_url"]
+
     xml = fetch_feed(feed_url)
-    if not xml:
+    if xml is None:
+        db.mark_source_checked(source_id, failed=True)
         return []
-    items = _parse_feed(xml, feed_url)
+
+    items = parse_feed(xml)
     if not items:
-        update_source_last_checked(source["id"])
+        db.mark_source_checked(source_id, failed=False)
         return []
-    inserted = insert_ingested_items(source["id"], items)
-    update_source_last_checked(source["id"])
-    return inserted
+
+    new_ids = db.insert_articles(source_id, items)
+    db.mark_source_checked(source_id, failed=False)
+    log.info("Ingested %d new from %s (%d parsed)", len(new_ids), source["name"], len(items))
+    return new_ids
 
 
-def ingest_all_due(limit_sources: int | None = None) -> list[int]:
-    """Run ingestion for due sources; return all new item ids. limit_sources caps how many sources to process."""
-    sources = get_sources_due()
-    if limit_sources is not None and limit_sources > 0:
-        sources = sources[:limit_sources]
-    all_ids = []
-    for s in sources:
-        all_ids.extend(ingest_source(s))
-    return all_ids
+def ingest_all_due() -> list[int]:
+    """Run ingestion for all due sources. Returns all new article IDs."""
+    from config import RSS
+    sources = db.get_sources_due()
+
+    # Skip sources with too many consecutive failures
+    healthy = [s for s in sources if s["consecutive_failures"] < RSS.max_consecutive_failures]
+    if len(healthy) < len(sources):
+        skipped = len(sources) - len(healthy)
+        log.warning("Skipping %d unhealthy sources (>%d consecutive failures)",
+                     skipped, RSS.max_consecutive_failures)
+
+    all_new = []
+    for source in healthy:
+        try:
+            new_ids = ingest_source(source)
+            all_new.extend(new_ids)
+        except Exception:
+            log.exception("Error ingesting source %s", source.get("name"))
+            db.mark_source_checked(source["id"], failed=True)
+    return all_new
